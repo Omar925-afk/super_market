@@ -37,6 +37,7 @@ class SupermarketMVPTests(unittest.TestCase):
         app.init_db()
         with app.get_conn() as conn:
             app.seed_demo_data(conn)
+            conn.execute("UPDATE users SET must_change_pin = 0 WHERE username = 'admin'")
         self.admin_session = app.authenticate_user("admin", "12345678")
         self.admin_token = self.admin_session["token"]
 
@@ -1018,6 +1019,8 @@ class SupermarketMVPTests(unittest.TestCase):
         app.DB_PATH = os.path.join(self.temp_dir.name, "demo-empty.db")
         try:
             app.init_db()
+            with app.get_conn() as conn:
+                conn.execute("UPDATE users SET must_change_pin = 0 WHERE username = 'admin'")
             admin = app.authenticate_user("admin", "12345678")
             app.create_managed_user("demo-cashier", "112233", "CASHIER")
             server, thread, base_url = self.start_server()
@@ -1096,6 +1099,143 @@ class SupermarketMVPTests(unittest.TestCase):
             self.assertEqual(settings["language"], "en")
             self.assertEqual(settings["currency_code"], "USD")
             self.assertEqual(settings["setup_completed"], "1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_empty_database_bootstraps_admin_admin_login(self):
+        original_db_path = app.DB_PATH
+        app.DB_PATH = os.path.join(self.temp_dir.name, "first-run.db")
+        try:
+            with patch.dict(os.environ, {"SUPERMARKET_ADMIN_PIN": ""}):
+                app.init_db()
+                admin = app.authenticate_user("admin", "admin")
+            self.assertIsNotNone(admin)
+            self.assertEqual(admin["role"], "ADMIN")
+            self.assertTrue(admin["must_change_pin"])
+        finally:
+            app.DB_PATH = original_db_path
+
+    def test_legacy_user_schema_migrates_only_default_admin_to_pin_change(self):
+        legacy_path = os.path.join(self.temp_dir.name, "legacy-users.db")
+        conn = sqlite3.connect(legacy_path)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(
+                """
+                CREATE TABLE users (
+                    id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL,
+                    pin_hash TEXT NOT NULL, role TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO users (id, username, pin_hash, role, created_at) "
+                "VALUES (?, ?, ?, 'ADMIN', 'now')",
+                [
+                    ("default-admin", "admin", app.hash_pin("admin")),
+                    ("custom-admin", "owner", app.hash_pin("custom-pin")),
+                ],
+            )
+            app.migrate_must_change_pin(conn)
+            app.migrate_must_change_pin(conn)
+            flags = {
+                row["username"]: row["must_change_pin"]
+                for row in conn.execute(
+                    "SELECT username, must_change_pin FROM users"
+                )
+            }
+        finally:
+            conn.close()
+        self.assertEqual(flags, {"admin": 1, "owner": 0})
+
+    def test_bootstrap_admin_must_change_pin_before_using_admin_apis(self):
+        original_db_path = app.DB_PATH
+        app.DB_PATH = os.path.join(self.temp_dir.name, "forced-pin.db")
+        server = None
+        try:
+            with patch.dict(os.environ, {"SUPERMARKET_ADMIN_PIN": ""}):
+                app.init_db()
+            server, thread, base_url = self.start_server()
+            with self.request(
+                base_url, "/api/login", "POST",
+                data={"username": "admin", "pin": "admin"},
+            ) as response:
+                login = json.load(response)
+            token = login["token"]
+            self.assertTrue(login["user"]["must_change_pin"])
+
+            with self.request(base_url, "/api/session", token=token) as response:
+                self.assertTrue(json.load(response)["must_change_pin"])
+
+            for path, data in (
+                ("/api/settings", None),
+                ("/api/setup/complete", {"username": "bypass", "pin": "secure-pin"}),
+            ):
+                with self.subTest(path=path), self.assertRaises(
+                    urllib.error.HTTPError
+                ) as error:
+                    self.request(
+                        base_url, path, "POST" if data else "GET",
+                        token=token, data=data,
+                    )
+                self.assertEqual(error.exception.code, 403)
+                error.exception.close()
+
+            for credentials in (
+                {"username": "admin", "pin": "admin"},
+                {"username": "owner-new", "pin": "   "},
+            ):
+                with self.subTest(credentials=credentials), self.assertRaises(
+                    urllib.error.HTTPError
+                ) as error:
+                    self.request(
+                        base_url, "/api/users/change-pin", "POST",
+                        token=token, data=credentials,
+                    )
+                self.assertEqual(error.exception.code, 400)
+                error.exception.close()
+
+            with self.request(
+                base_url, "/api/users/change-pin", "POST", token,
+                {"username": "owner-new", "pin": "strong-pin-123"},
+            ) as response:
+                changed = json.load(response)
+            self.assertFalse(changed["must_change_pin"])
+            self.assertEqual(changed["username"], "owner-new")
+            self.assertFalse(app.get_session(token)["must_change_pin"])
+            self.assertEqual(
+                app.authenticate_user("owner-new", "strong-pin-123")["role"],
+                "ADMIN",
+            )
+            with self.request(base_url, "/api/settings", token=token) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            if server:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+            app.DB_PATH = original_db_path
+
+    def test_admin_can_change_own_login_from_manager_and_revokes_other_sessions(self):
+        second_admin_session = app.authenticate_user("admin", "12345678")
+        server, thread, base_url = self.start_server()
+        try:
+            with self.request(
+                base_url, "/api/account/credentials", "POST", self.admin_token,
+                {"username": "store-owner", "pin": "newsecurepin"},
+            ) as response:
+                result = json.load(response)
+            self.assertEqual(result["username"], "store-owner")
+            self.assertIsNotNone(app.get_session(self.admin_token))
+            self.assertIsNone(app.get_session(second_admin_session["token"]))
+            self.assertIsNone(app.authenticate_user("admin", "12345678"))
+            self.assertEqual(
+                app.authenticate_user("store-owner", "newsecurepin")["role"],
+                "ADMIN",
+            )
         finally:
             server.shutdown()
             server.server_close()

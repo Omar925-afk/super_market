@@ -278,6 +278,7 @@ def init_db() -> None:
               pin_hash TEXT NOT NULL,
               role TEXT NOT NULL CHECK(role IN ('ADMIN', 'CASHIER', 'WORKER')),
               is_active INTEGER NOT NULL DEFAULT 1,
+              must_change_pin INTEGER NOT NULL DEFAULT 0,
               created_at TEXT NOT NULL
             );
 
@@ -332,6 +333,7 @@ def init_db() -> None:
                 ("setup_completed", "0"),
             ),
         )
+        migrate_must_change_pin(conn)
         conn.execute(
             """
             INSERT OR IGNORE INTO license_state (
@@ -343,10 +345,13 @@ def init_db() -> None:
 
         if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
             configured_pin = os.environ.get("SUPERMARKET_ADMIN_PIN", "").strip()
-            admin_pin = configured_pin or f"{secrets.randbelow(100_000_000):08d}"
-            create_user(conn, "admin", admin_pin, "ADMIN")
+            admin_pin = configured_pin or "admin"
+            admin = create_user(conn, "admin", admin_pin, "ADMIN")
+            conn.execute(
+                "UPDATE users SET must_change_pin = 1 WHERE id = ?", (admin["id"],)
+            )
             if not configured_pin:
-                print(f"First-run admin setup PIN: {admin_pin}", flush=True)
+                print("First-run login: admin / admin (change this immediately)", flush=True)
 
 def hash_pin(pin: str) -> str:
     salt = secrets.token_bytes(16)
@@ -363,6 +368,27 @@ def verify_pin(pin: str, stored_hash: str) -> bool:
         return hmac.compare_digest(digest.hex(), digest_hex)
     except (ValueError, TypeError):
         return False
+
+
+def migrate_must_change_pin(conn: sqlite3.Connection) -> None:
+    user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+    if "must_change_pin" in user_columns:
+        return
+    conn.execute(
+        "ALTER TABLE users ADD COLUMN must_change_pin INTEGER NOT NULL DEFAULT 0"
+    )
+    default_admins = conn.execute(
+        "SELECT id, username, pin_hash FROM users WHERE role = 'ADMIN'"
+    ).fetchall()
+    for existing_admin in default_admins:
+        if (
+            existing_admin["username"].casefold() == "admin"
+            and verify_pin("admin", existing_admin["pin_hash"])
+        ):
+            conn.execute(
+                "UPDATE users SET must_change_pin = 1 WHERE id = ?",
+                (existing_admin["id"],),
+            )
 
 
 def create_user(
@@ -394,10 +420,58 @@ def create_managed_user(username: str, pin: str, role: str) -> dict:
         return create_user(conn, username, pin, role)
 
 
+def update_admin_credentials(
+    user_id: str,
+    username: object,
+    pin: object,
+    session_token: str,
+) -> dict:
+    clean_username = str(username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}", clean_username):
+        raise ValueError("اسم المستخدم يجب أن يتكون من 3 إلى 40 حرفاً أو رقماً")
+    if not isinstance(pin, str) or not pin.strip() or len(pin) < 4 or len(pin) > 128:
+        raise ValueError("رمز الدخول يجب أن يتكون من 4 إلى 128 حرفاً")
+    if pin.strip().casefold() == "admin":
+        raise ValueError("اختر رمز دخول مختلفاً عن admin")
+    token_hash = hashlib.sha256(session_token.encode("utf-8")).hexdigest()
+    with get_conn() as conn:
+        admin = conn.execute(
+            "SELECT id, must_change_pin FROM users "
+            "WHERE id = ? AND role = 'ADMIN' AND is_active = 1",
+            (user_id,),
+        ).fetchone()
+        if not admin:
+            raise ValueError("يجب تسجيل الدخول بحساب مدير لتغيير بيانات الدخول")
+        if admin["must_change_pin"] and clean_username.casefold() == "admin":
+            raise ValueError("اختر اسم مستخدم مختلفاً عن admin قبل استخدام النظام")
+        current_session = conn.execute(
+            "SELECT 1 FROM sessions WHERE token_hash = ? AND user_id = ? AND role = 'ADMIN'",
+            (token_hash, user_id),
+        ).fetchone()
+        if not current_session:
+            raise ValueError("جلسة المدير غير صالحة")
+        duplicate = conn.execute(
+            "SELECT 1 FROM users WHERE username = ? AND id <> ?",
+            (clean_username, user_id),
+        ).fetchone()
+        if duplicate:
+            raise ValueError("اسم المستخدم مسجل بالفعل")
+        conn.execute(
+            "UPDATE users SET username = ?, pin_hash = ?, must_change_pin = 0 WHERE id = ?",
+            (clean_username, hash_pin(pin), user_id),
+        )
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?",
+            (user_id, token_hash),
+        )
+    return {"username": clean_username}
+
+
 def authenticate_user(username: str, pin: str) -> dict | None:
     with get_conn() as conn:
         user = conn.execute(
-            "SELECT id, username, pin_hash, role FROM users WHERE username = ? AND is_active = 1",
+            "SELECT id, username, pin_hash, role, must_change_pin "
+            "FROM users WHERE username = ? AND is_active = 1",
             (str(username or "").strip(),),
         ).fetchone()
         if not user or not verify_pin(str(pin or ""), user["pin_hash"]):
@@ -417,6 +491,7 @@ def authenticate_user(username: str, pin: str) -> dict | None:
             "user_id": user["id"],
             "username": user["username"],
             "role": user["role"],
+            "must_change_pin": bool(user["must_change_pin"]),
         }
 
 
@@ -427,7 +502,7 @@ def get_session(token: str) -> dict | None:
     with get_conn() as conn:
         session = conn.execute(
             """
-            SELECT s.user_id, u.username, u.role
+            SELECT s.user_id, u.username, u.role, u.must_change_pin
             FROM sessions s JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ? AND u.is_active = 1 AND s.role = u.role
             """,
@@ -1350,8 +1425,10 @@ def complete_setup(
     clean_username = str(username or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}", clean_username):
         raise ValueError("اسم المستخدم يجب أن يتكون من 3 إلى 40 حرفاً أو رقماً")
-    if not isinstance(pin, str) or len(pin) < 4 or len(pin) > 128:
+    if not isinstance(pin, str) or not pin.strip() or len(pin) < 4 or len(pin) > 128:
         raise ValueError("رمز الدخول يجب أن يتكون من 4 إلى 128 حرفاً")
+    if pin.strip().casefold() == "admin":
+        raise ValueError("اختر رمز دخول مختلفاً عن admin")
     with get_conn() as conn:
         admin = conn.execute(
             "SELECT id, role FROM users WHERE id = ? AND is_active = 1", (user_id,)
@@ -1368,7 +1445,7 @@ def complete_setup(
             store_name, vat_percent, None, language, currency_code, conn
         )
         conn.execute(
-            "UPDATE users SET username = ?, pin_hash = ? WHERE id = ?",
+            "UPDATE users SET username = ?, pin_hash = ?, must_change_pin = 0 WHERE id = ?",
             (clean_username, hash_pin(pin), user_id),
         )
         conn.execute(
@@ -2191,6 +2268,16 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <!-- 3. Manager -->
   <section id="manager" class="panel">
+    <div id="must-change-pin-banner" class="alert err" role="alert" aria-live="assertive" hidden>
+      <h3 data-i18n="security.changeRequired">يجب تغيير بيانات الدخول الافتراضية قبل استخدام النظام.</h3>
+      <p data-i18n="security.changeHelp">اختر اسم مستخدم جديداً ورمز دخول غير admin. لا يمكن إغلاق هذا التنبيه.</p>
+      <label for="first-run-username" data-i18n="login.username">اسم المستخدم</label>
+      <input id="first-run-username" maxlength="40" autocomplete="username" />
+      <label for="first-run-pin" data-i18n="users.newPin">رمز دخول جديد (4 أحرف على الأقل)</label>
+      <input id="first-run-pin" type="password" maxlength="128" autocomplete="new-password" />
+      <button class="btn" type="button" onclick="changeInitialAdminCredentials()" data-i18n="security.changeButton">تغيير بيانات الدخول للمتابعة</button>
+      <div id="must-change-pin-msg" aria-live="polite"></div>
+    </div>
     <div class="kpi-row">
       <div class="kpi"><div data-i18n="manager.invoiceCount">عدد الفواتير</div><div class="val" id="kpi-cnt">0</div></div>
       <div class="kpi"><div data-i18n="manager.revenue">إجمالي المبيعات</div><div class="val" id="kpi-rev">0</div></div>
@@ -2276,6 +2363,13 @@ HTML_PAGE = """<!DOCTYPE html>
         <button class="btn" type="button" onclick="createManagedUser()" data-i18n="users.add">إضافة المستخدم</button>
         <div id="users-msg"></div>
         <table><thead><tr><th data-i18n="users.username">المستخدم</th><th data-i18n="users.role">الدور</th><th data-i18n="users.state">الحالة</th><th data-i18n="table.action">إجراء</th></tr></thead><tbody id="users-body"></tbody></table>
+        <h4 data-i18n="users.changeOwn">تغيير بيانات دخول المدير</h4>
+        <label for="admin-username" data-i18n="login.username">اسم المستخدم</label>
+        <input id="admin-username" maxlength="40" autocomplete="username" />
+        <label for="admin-pin" data-i18n="users.newPin">رمز دخول جديد (4 أحرف على الأقل)</label>
+        <input id="admin-pin" type="password" maxlength="128" autocomplete="new-password" />
+        <button class="btn" type="button" onclick="updateAdminCredentials()" data-i18n="users.saveCredentials">حفظ بيانات المدير</button>
+        <div id="admin-credentials-msg" aria-live="polite"></div>
       </div>
       <div class="box">
         <h3 data-i18n="settings.title">إعدادات المتجر والإيصال</h3>
@@ -2435,6 +2529,15 @@ const TRANSLATIONS = {
     'currency.custom': 'رمز مخصص', 'users.title': 'إدارة المستخدمين',
     'users.role': 'الدور', 'users.add': 'إضافة المستخدم',
     'users.username': 'المستخدم', 'users.state': 'الحالة',
+    'users.changeOwn': 'تغيير بيانات دخول المدير',
+    'users.newPin': 'رمز دخول جديد (4 أحرف على الأقل)',
+    'users.saveCredentials': 'حفظ بيانات المدير',
+    'users.credentialsSaved': 'تم تحديث بيانات دخول المدير.',
+    'security.changeRequired': 'يجب تغيير بيانات الدخول الافتراضية قبل استخدام النظام.',
+    'security.changeHelp': 'اختر اسم مستخدم جديداً ورمز دخول غير admin. لا يمكن إغلاق هذا التنبيه.',
+    'security.changeButton': 'تغيير بيانات الدخول للمتابعة',
+    'security.changeDone': 'تم تغيير بيانات الدخول. يمكنك الآن استخدام النظام.',
+    'security.changePinRequired': 'يجب تغيير اسم المستخدم ورمز الدخول أولاً.',
     'license.title': 'حالة الترخيص', 'license.trial': 'فترة تجريبية',
     'license.active': 'مرخّص', 'license.expired': 'منتهية الصلاحية',
     'license.days': 'الأيام المتبقية', 'license.instance': 'معرّف التثبيت',
@@ -2536,6 +2639,15 @@ const TRANSLATIONS = {
     'currency.custom': 'Custom symbol', 'users.title': 'User Management',
     'users.role': 'Role', 'users.add': 'Add user',
     'users.username': 'User', 'users.state': 'Status',
+    'users.changeOwn': 'Change Administrator Login',
+    'users.newPin': 'New PIN (at least 4 characters)',
+    'users.saveCredentials': 'Save Administrator Credentials',
+    'users.credentialsSaved': 'Administrator credentials updated.',
+    'security.changeRequired': 'Change the default administrator credentials before using the system.',
+    'security.changeHelp': 'Choose a new username and a PIN other than admin. This warning cannot be dismissed.',
+    'security.changeButton': 'Change credentials to continue',
+    'security.changeDone': 'Credentials changed. You can now use the system.',
+    'security.changePinRequired': 'Change the username and PIN before continuing.',
     'license.title': 'License Status', 'license.trial': 'Free trial',
     'license.active': 'Licensed', 'license.expired': 'Expired',
     'license.days': 'Days remaining', 'license.instance': 'Instance ID',
@@ -2779,7 +2891,8 @@ async function api(url, method='GET', body=null) {
   if (!res.ok) {
     const message = res.status === 401
       ? (url === '/api/login' ? tr('login.invalid') : tr('login.required'))
-      : res.status === 403 ? tr('status.forbidden')
+      : res.status === 403 ? (currentUser && currentUser.must_change_pin
+        ? tr('security.changePinRequired') : tr('status.forbidden'))
         : res.status >= 500 ? tr('status.internal')
           : data.error || tr('status.error');
     throw new Error(message);
@@ -2827,24 +2940,29 @@ function roleName(role) {
 
 function applyRole() {
   const loggedIn = Boolean(currentUser);
+  const mustChangePin = loggedIn && currentUser.role === 'ADMIN' && currentUser.must_change_pin;
   document.getElementById('login-box').classList.toggle('logged-in', loggedIn);
   document.getElementById('login-username').hidden = loggedIn;
   document.getElementById('login-pin').hidden = loggedIn;
   document.getElementById('login-button').hidden = loggedIn;
   document.getElementById('logout-button').hidden = !loggedIn;
   document.querySelectorAll('.tab-btn[data-roles]').forEach(button => {
-    button.hidden = !loggedIn || !button.dataset.roles.split(',').includes(currentUser.role);
+    const isManagerTab = button.getAttribute('onclick').includes("showTab('manager'");
+    button.hidden = !loggedIn || !button.dataset.roles.split(',').includes(currentUser.role) ||
+      (mustChangePin && !isManagerTab);
   });
   document.querySelectorAll('.panel').forEach(panel => {
-    const allowed = panel.id === 'receipt' ? true :
+    const allowed = mustChangePin ? panel.id === 'manager' :
+      panel.id === 'receipt' ? true :
       (panel.id === 'pos' ? ['ADMIN', 'CASHIER'] : panel.id === 'worker' ? ['ADMIN', 'WORKER'] : ['ADMIN'])
         .includes(currentUser && currentUser.role);
     panel.hidden = !loggedIn || !allowed;
     panel.classList.remove('active');
   });
   document.getElementById('receipt').hidden = true;
+  document.getElementById('must-change-pin-banner').hidden = !mustChangePin;
   if (loggedIn) {
-    const firstTab = currentUser.role === 'WORKER' ? 'worker' : 'pos';
+    const firstTab = mustChangePin ? 'manager' : currentUser.role === 'WORKER' ? 'worker' : 'pos';
     document.getElementById(firstTab).classList.add('active');
     const firstButton = document.querySelector(`.tab-btn[onclick*="'${firstTab}'"]`);
     if (firstButton) firstButton.classList.add('active');
@@ -2877,6 +2995,12 @@ async function initializeSession() {
 
 async function loadDashboard() {
   if (!currentUser) return;
+  if (currentUser.role === 'ADMIN' && currentUser.must_change_pin) {
+    document.getElementById('must-change-pin-banner').hidden = false;
+    document.getElementById('first-run-username').value = currentUser.username;
+    return;
+  }
+  document.getElementById('must-change-pin-banner').hidden = true;
   const settings = await api('/api/settings');
   currencyCode = settings.currency_code || 'EGP';
   applyLanguage(settings.language || currentLanguage);
@@ -2893,6 +3017,7 @@ async function loadDashboard() {
     document.getElementById('store-name').value = settings.store_name;
     document.getElementById('vat-percent').value = settings.vat_percent;
     document.getElementById('receipt-width').value = settings.receipt_width;
+    document.getElementById('admin-username').value = currentUser.username;
     renderUsers(await api('/api/users'));
     loadLicenseStatus();
     document.getElementById('setup-wizard').hidden = settings.setup_completed === '1';
@@ -2978,6 +3103,43 @@ async function deactivateManagedUser(userId) {
     renderUsers(await api('/api/users'));
   } catch (error) {
     showOrderMessage('users-msg', error.message, false);
+  }
+}
+
+async function updateAdminCredentials() {
+  try {
+    const result = await api('/api/account/credentials', 'POST', {
+      username: document.getElementById('admin-username').value,
+      pin: document.getElementById('admin-pin').value
+    });
+    currentUser.username = result.username;
+    document.getElementById('admin-pin').value = '';
+    document.getElementById('login-msg').textContent =
+      `${tr('login.welcome')} ${currentUser.username} (${roleName(currentUser.role)})`;
+    showOrderMessage(
+      'admin-credentials-msg', tr('users.credentialsSaved'), true
+    );
+  } catch (error) {
+    showOrderMessage('admin-credentials-msg', error.message, false);
+  }
+}
+
+async function changeInitialAdminCredentials() {
+  const message = document.getElementById('must-change-pin-msg');
+  try {
+    const result = await api('/api/users/change-pin', 'POST', {
+      username: document.getElementById('first-run-username').value,
+      pin: document.getElementById('first-run-pin').value
+    });
+    currentUser.username = result.username;
+    currentUser.must_change_pin = false;
+    document.getElementById('first-run-pin').value = '';
+    document.getElementById('must-change-pin-banner').hidden = true;
+    message.textContent = tr('security.changeDone');
+    applyRole();
+    await loadDashboard();
+  } catch (error) {
+    message.textContent = error.message;
   }
 }
 
@@ -4059,10 +4221,38 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _authorize(self, roles: set[str] | None = None) -> dict | None:
+    def _discard_request_body(self) -> None:
+        remaining = int(self.headers.get("Content-Length", "0"))
+        deadline = time.monotonic() + 1.0
+        previous_timeout = self.connection.gettimeout()
+        try:
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    break
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            self.connection.settimeout(previous_timeout)
+
+    def _authorize(
+        self, roles: set[str] | None = None, allow_pin_change: bool = False
+    ) -> dict | None:
         session = get_session(self.headers.get("X-Session-Token", ""))
         if not session:
             self._json(401, {"error": "يلزم تسجيل الدخول"})
+            return None
+        if (
+            session["role"] == "ADMIN"
+            and session["must_change_pin"]
+            and not allow_pin_change
+        ):
+            self._json(403, {"error": "يجب تغيير اسم المستخدم ورمز الدخول أولاً"})
             return None
         if roles is not None and session["role"] not in roles:
             self._json(403, {"error": "ليست لديك صلاحية لتنفيذ هذا الإجراء"})
@@ -4140,7 +4330,7 @@ class Handler(BaseHTTPRequestHandler):
         roles = role_rules.get(path)
         if receipt_match:
             roles = {"ADMIN", "CASHIER"}
-        session = self._authorize(roles)
+        session = self._authorize(roles, allow_pin_change=path == "/api/session")
         if not session:
             return
         try:
@@ -4149,6 +4339,7 @@ class Handler(BaseHTTPRequestHandler):
                     "user_id": session["user_id"],
                     "username": session["username"],
                     "role": session["role"],
+                    "must_change_pin": bool(session["must_change_pin"]),
                 })
             elif path == "/api/dashboard":
                 self._json(200, get_dashboard_data())
@@ -4205,6 +4396,7 @@ class Handler(BaseHTTPRequestHandler):
                         "user_id": user["user_id"],
                         "username": user["username"],
                         "role": user["role"],
+                        "must_change_pin": user["must_change_pin"],
                     },
                 })
             except Exception as exc:
@@ -4212,8 +4404,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/logout":
-            session = self._authorize()
+            session = self._authorize(allow_pin_change=True)
             if not session:
+                self._discard_request_body()
+                self.close_connection = True
                 return
             try:
                 revoke_session(self.headers.get("X-Session-Token", ""))
@@ -4240,10 +4434,16 @@ class Handler(BaseHTTPRequestHandler):
             "/api/setup/complete": {"ADMIN"},
             "/api/license/activate": {"ADMIN"},
             "/api/license/deactivate": {"ADMIN"},
+            "/api/account/credentials": {"ADMIN"},
+            "/api/users/change-pin": {"ADMIN"},
         }
         roles = {"ADMIN"} if is_void_path or is_deactivate_path else role_rules.get(path)
-        session = self._authorize(roles)
+        session = self._authorize(
+            roles, allow_pin_change=path == "/api/users/change-pin"
+        )
         if not session:
+            self._discard_request_body()
+            self.close_connection = True
             return
         try:
             if path == "/api/products/import-csv":
@@ -4347,6 +4547,21 @@ class Handler(BaseHTTPRequestHandler):
                 )
             elif path == "/api/license/deactivate":
                 self._json(200, LicenseManager().deactivate_license())
+            elif path == "/api/account/credentials":
+                self._json(200, update_admin_credentials(
+                    session["user_id"],
+                    data.get("username"),
+                    data.get("pin"),
+                    self.headers.get("X-Session-Token", ""),
+                ))
+            elif path == "/api/users/change-pin":
+                result = update_admin_credentials(
+                    session["user_id"],
+                    data.get("username"),
+                    data.get("pin"),
+                    self.headers.get("X-Session-Token", ""),
+                )
+                self._json(200, {**result, "must_change_pin": False})
             elif path == "/api/users":
                 self._json(201, create_managed_user(
                     data.get("username", ""),
