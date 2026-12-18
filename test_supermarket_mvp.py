@@ -4,6 +4,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.request
 
@@ -14,15 +15,44 @@ class SupermarketMVPTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.original_db_path = app.DB_PATH
-        self.original_token = app.SESSION_TOKEN
+        self.original_admin_pin = os.environ.get("SUPERMARKET_ADMIN_PIN")
+        os.environ["SUPERMARKET_ADMIN_PIN"] = "12345678"
         app.DB_PATH = os.path.join(self.temp_dir.name, "test.db")
-        app.SESSION_TOKEN = "test-session-token"
         app.init_db()
+        with app.get_conn() as conn:
+            app.seed_demo_data(conn)
+        self.admin_session = app.authenticate_user("admin", "12345678")
+        self.admin_token = self.admin_session["token"]
 
     def tearDown(self):
         app.DB_PATH = self.original_db_path
-        app.SESSION_TOKEN = self.original_token
+        if self.original_admin_pin is None:
+            os.environ.pop("SUPERMARKET_ADMIN_PIN", None)
+        else:
+            os.environ["SUPERMARKET_ADMIN_PIN"] = self.original_admin_pin
         self.temp_dir.cleanup()
+
+    def start_server(self):
+        server = app.ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread, f"http://127.0.0.1:{server.server_port}"
+
+    def request(self, base_url, path, method="GET", token=None, data=None, raw=None, headers=None):
+        request_headers = dict(headers or {})
+        if token:
+            request_headers["X-Session-Token"] = token
+        body = raw
+        if data is not None:
+            body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+            request_headers.setdefault("Content-Type", "application/json")
+        request = urllib.request.Request(
+            base_url + path,
+            data=body,
+            headers=request_headers,
+            method=method,
+        )
+        return urllib.request.urlopen(request, timeout=5)
 
     def test_worker_account_records_payment_and_remaining_salary(self):
         worker = app.add_worker("أحمد", 4000)
@@ -394,7 +424,7 @@ class SupermarketMVPTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 401)
             error.exception.close()
 
-            request.add_header("X-Session-Token", app.SESSION_TOKEN)
+            request.add_header("X-Session-Token", self.admin_token)
             with urllib.request.urlopen(request, timeout=3) as response:
                 self.assertEqual(json.load(response)["status"], "VOIDED")
         finally:
@@ -415,7 +445,7 @@ class SupermarketMVPTests(unittest.TestCase):
 
             request = urllib.request.Request(
                 f"{base_url}/api/dashboard",
-                headers={"X-Session-Token": app.SESSION_TOKEN},
+                headers={"X-Session-Token": self.admin_token},
             )
             with urllib.request.urlopen(request, timeout=3) as response:
                 self.assertEqual(response.status, 200)
@@ -469,9 +499,15 @@ class SupermarketMVPTests(unittest.TestCase):
         self.assertIn("payment_type", columns)
         self.assertIn("status", columns)
         self.assertIn("voided_at", columns)
+        self.assertIn("subtotal", columns)
+        self.assertIn("vat_amount", columns)
+        self.assertIn("user_id", columns)
         self.assertIn("workers", tables)
         self.assertIn("worker_payments", tables)
         self.assertIn("purchase_orders", tables)
+        self.assertIn("users", tables)
+        self.assertIn("sessions", tables)
+        self.assertIn("store_settings", tables)
 
     def test_purchase_order_migration_preserves_legacy_orders(self):
         legacy_path = os.path.join(self.temp_dir.name, "legacy-purchase-orders.db")
@@ -605,7 +641,7 @@ class SupermarketMVPTests(unittest.TestCase):
                 ).encode("utf-8"),
                 headers={
                     "Content-Type": "application/json",
-                    "X-Session-Token": app.SESSION_TOKEN,
+                    "X-Session-Token": self.admin_token,
                 },
                 method="POST",
             )
@@ -620,7 +656,7 @@ class SupermarketMVPTests(unittest.TestCase):
                 ).encode("utf-8"),
                 headers={
                     "Content-Type": "application/json",
-                    "X-Session-Token": app.SESSION_TOKEN,
+                    "X-Session-Token": self.admin_token,
                 },
                 method="POST",
             )
@@ -637,7 +673,7 @@ class SupermarketMVPTests(unittest.TestCase):
                 ).encode("utf-8"),
                 headers={
                     "Content-Type": "application/json",
-                    "X-Session-Token": app.SESSION_TOKEN,
+                    "X-Session-Token": self.admin_token,
                 },
                 method="POST",
             )
@@ -654,7 +690,7 @@ class SupermarketMVPTests(unittest.TestCase):
                 ).encode("utf-8"),
                 headers={
                     "Content-Type": "application/json",
-                    "X-Session-Token": app.SESSION_TOKEN,
+                    "X-Session-Token": self.admin_token,
                 },
                 method="POST",
             )
@@ -663,6 +699,387 @@ class SupermarketMVPTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 400)
             self.assertIn("صحيح", error.exception.read().decode("utf-8"))
             error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_rbac_rejects_missing_and_wrong_role_tokens(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(base_url, "/api/products")
+            self.assertEqual(error.exception.code, 401)
+            error.exception.close()
+
+            cashier = json.load(self.request(
+                base_url,
+                "/api/users",
+                "POST",
+                self.admin_token,
+                {"username": "cashier1", "pin": "1111", "role": "CASHIER"},
+            ))
+            worker = json.load(self.request(
+                base_url,
+                "/api/users",
+                "POST",
+                self.admin_token,
+                {"username": "worker1", "pin": "2222", "role": "WORKER"},
+            ))
+            self.assertEqual(cashier["role"], "CASHIER")
+            self.assertEqual(worker["role"], "WORKER")
+            cashier_login = json.load(self.request(
+                base_url, "/api/login", "POST",
+                data={"username": "cashier1", "pin": "1111"},
+            ))
+            worker_login = json.load(self.request(
+                base_url, "/api/login", "POST",
+                data={"username": "worker1", "pin": "2222"},
+            ))
+            cashier_token = cashier_login["token"]
+            worker_token = worker_login["token"]
+
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(base_url, "/api/dashboard", token=cashier_token)
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(
+                    base_url, "/api/receive", "POST", cashier_token,
+                    {"barcode": "6221001", "packs": 1},
+                )
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+            with self.request(base_url, "/api/products", token=cashier_token) as response:
+                self.assertEqual(response.status, 200)
+
+            with self.request(
+                base_url, "/api/sale", "POST", cashier_token,
+                {"items": [{"barcode": "6221002", "qty": 1}]},
+            ) as response:
+                sale = json.load(response)
+                self.assertNotIn("profit", sale)
+            with self.request(base_url, "/api/z-report", token=cashier_token) as response:
+                self.assertEqual(json.load(response)["cash_sales"], 16)
+            with self.request(
+                base_url, f"/api/sales/{sale['sale_id']}/receipt", token=cashier_token
+            ) as response:
+                self.assertEqual(json.load(response)["sale_id"], sale["sale_id"])
+
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(base_url, "/api/dashboard", token=worker_token)
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(
+                    base_url, "/api/sale", "POST", worker_token,
+                    {"items": [{"barcode": "6221002", "qty": 1}]},
+                )
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+            with self.request(
+                base_url, "/api/transfer", "POST", worker_token,
+                {"barcode": "6221003", "quantity": 1, "unit_type": "unit"},
+            ) as response:
+                self.assertEqual(response.status, 200)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_sale_rejects_insufficient_valid_floor_stock_without_negative_stock(self):
+        before = app.get_dashboard_data()["sales"]["count"]
+        with self.assertRaisesRegex(ValueError, "رصيد الصالة"):
+            app.process_sale([{"barcode": "6221001", "qty": 9}])
+
+        with app.get_conn() as conn:
+            floor_rows = conn.execute("SELECT floor_qty FROM batches").fetchall()
+            sales_count = conn.execute("SELECT COUNT(*) FROM sales").fetchone()[0]
+        self.assertTrue(all(row["floor_qty"] >= 0 for row in floor_rows))
+        self.assertEqual(sales_count, before)
+
+    def test_request_body_size_limit_returns_413(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(
+                    base_url,
+                    "/api/sale",
+                    "POST",
+                    raw=b"x" * (app.MAX_REQUEST_BYTES + 1),
+                    headers={"Content-Type": "application/json"},
+                )
+            self.assertEqual(error.exception.code, 413)
+            self.assertNotIn("Traceback", error.exception.read().decode("utf-8"))
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_backup_download_is_a_valid_consistent_sqlite_snapshot(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with self.request(base_url, "/api/backup/download", token=self.admin_token) as response:
+                backup_bytes = response.read()
+                self.assertIn("attachment", response.headers["Content-Disposition"])
+            self.assertTrue(backup_bytes.startswith(b"SQLite format 3\x00"))
+            backup_path = os.path.join(self.temp_dir.name, "downloaded.db")
+            with open(backup_path, "wb") as backup_file:
+                backup_file.write(backup_bytes)
+            conn = sqlite3.connect(backup_path)
+            try:
+                self.assertEqual(conn.execute("PRAGMA quick_check").fetchone()[0], "ok")
+                self.assertEqual(
+                    conn.execute("SELECT COUNT(*) FROM products").fetchone()[0], 5
+                )
+            finally:
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_restore_validates_database_and_keeps_pre_restore_safety_copy(self):
+        snapshot_path = app.create_backup_snapshot()
+        try:
+            with open(snapshot_path, "rb") as snapshot:
+                snapshot_bytes = snapshot.read()
+            with app.get_conn() as conn:
+                conn.execute("UPDATE products SET name = 'تغيير مؤقت' WHERE id = 'p1'")
+
+            app.restore_database(snapshot_bytes, "backup.db")
+
+            with app.get_conn() as conn:
+                restored_name = conn.execute(
+                    "SELECT name FROM products WHERE id = 'p1'"
+                ).fetchone()[0]
+            self.assertEqual(restored_name, "لبن جهينة 1 لتر")
+            safety_path = f"{app.DB_PATH}.pre-restore.db"
+            safety = sqlite3.connect(safety_path)
+            try:
+                copied_name = safety.execute(
+                    "SELECT name FROM products WHERE id = 'p1'"
+                ).fetchone()[0]
+            finally:
+                safety.close()
+            self.assertEqual(copied_name, "تغيير مؤقت")
+        finally:
+            if os.path.exists(snapshot_path):
+                os.unlink(snapshot_path)
+
+    def test_sale_calculates_and_persists_vat_amounts(self):
+        app.update_store_settings("متجر الاختبار", 14, "58mm")
+        sale = app.process_sale([{"barcode": "6221002", "qty": 1}])
+        self.assertEqual(sale["subtotal"], 16)
+        self.assertEqual(sale["vat_amount"], 2.24)
+        self.assertEqual(sale["total_amount"], 18.24)
+        self.assertEqual(sale["store"]["receipt_width"], "58mm")
+        with app.get_conn() as conn:
+            stored = conn.execute(
+                "SELECT subtotal, vat_amount, total_amount FROM sales WHERE id = ?",
+                (sale["sale_id"],),
+            ).fetchone()
+        self.assertEqual(tuple(stored), (16, 2.24, 18.24))
+
+    def test_z_report_totals_include_voids_and_net_cash(self):
+        first_cash = app.process_sale([{"barcode": "6221002", "qty": 1}])
+        app.process_sale([{"barcode": "6221002", "qty": 1}])
+        app.process_sale([{"barcode": "6221002", "qty": 1}], payment_type="credit")
+        app.void_sale(first_cash["sale_id"])
+
+        report = app.get_z_report()
+
+        self.assertEqual(report["cash_sales"], 16)
+        self.assertEqual(report["credit_sales"], 16)
+        self.assertEqual(report["vat_collected"], 0)
+        self.assertEqual(report["voided_invoices_count"], 1)
+        self.assertEqual(report["voided_invoices_total"], 16)
+        self.assertEqual(report["net_drawer_cash"], 0)
+
+    def test_csv_import_accepts_utf8_bom_and_reports_invalid_or_duplicate_rows(self):
+        csv_contents = (
+            "\ufeffbarcode,name,buy_price,sell_price,base_unit,pack_unit,pack_size,"
+            "min_floor_qty,min_wh_qty,is_perishable\r\n"
+            "9001,منتج مستورد,1.25,2.5,قطعة,علبة,6,2,4,0\r\n"
+            "9001,مكرر,1,2,قطعة,علبة,1,0,0,1\r\n"
+            "9002,غير صالح,nope,2,قطعة,علبة,1,0,0,1\r\n"
+        ).encode("utf-8")
+        server, thread, base_url = self.start_server()
+        try:
+            with self.request(
+                base_url,
+                "/api/products/import-csv",
+                "POST",
+                self.admin_token,
+                raw=csv_contents,
+                headers={"Content-Type": "text/csv; charset=utf-8"},
+            ) as response:
+                summary = json.load(response)
+            self.assertEqual(summary["inserted"], 1)
+            self.assertEqual(summary["updated_or_skipped"], 1)
+            self.assertEqual(len(summary["errors"]), 2)
+            with app.get_conn() as conn:
+                product = conn.execute(
+                    "SELECT name, units_per_pack, is_perishable FROM products WHERE barcode = '9001'"
+                ).fetchone()
+            self.assertEqual(tuple(product), ("منتج مستورد", 6, 0))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_malformed_json_returns_clean_error_without_exception_details(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(
+                    base_url,
+                    "/api/sale",
+                    "POST",
+                    self.admin_token,
+                    raw=b"{not-json}",
+                    headers={"Content-Type": "application/json"},
+                )
+            body = error.exception.read().decode("utf-8")
+            self.assertEqual(error.exception.code, 400)
+            self.assertNotIn("JSONDecodeError", body)
+            self.assertNotIn("Traceback", body)
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_internal_exception_is_logged_but_not_exposed_in_api_response(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with patch.object(app, "get_dashboard_data", side_effect=RuntimeError("private database detail")):
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self.request(base_url, "/api/dashboard", token=self.admin_token)
+            body = error.exception.read().decode("utf-8")
+            self.assertEqual(error.exception.code, 500)
+            self.assertNotIn("private database detail", body)
+            self.assertNotIn("Traceback", body)
+            self.assertIn("خطأ داخلي", body)
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_settings_language_and_currency_persist_and_non_admin_cannot_write(self):
+        cashier = app.create_managed_user("cashier-settings", "112233", "CASHIER")
+        server, thread, base_url = self.start_server()
+        try:
+            with self.request(
+                base_url, "/api/settings", "POST", self.admin_token,
+                {"language": "en", "currency_code": "SAR"},
+            ) as response:
+                self.assertEqual(json.load(response)["currency_code"], "SAR")
+            with self.request(base_url, "/api/settings", token=self.admin_token) as response:
+                settings = json.load(response)
+            self.assertEqual(settings["language"], "en")
+            self.assertEqual(settings["currency_code"], "SAR")
+            cashier_login = json.load(self.request(
+                base_url, "/api/login", "POST",
+                data={"username": "cashier-settings", "pin": "112233"},
+            ))
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(
+                    base_url, "/api/settings", "POST", cashier_login["token"],
+                    {"language": "ar", "currency_code": "EGP"},
+                )
+            self.assertEqual(error.exception.code, 403)
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_demo_endpoint_is_admin_only_and_seeds_expiry_tiers_only_on_request(self):
+        original_db_path = app.DB_PATH
+        app.DB_PATH = os.path.join(self.temp_dir.name, "demo-empty.db")
+        try:
+            app.init_db()
+            admin = app.authenticate_user("admin", "12345678")
+            app.create_managed_user("demo-cashier", "112233", "CASHIER")
+            server, thread, base_url = self.start_server()
+            try:
+                cashier = json.load(self.request(
+                    base_url, "/api/login", "POST",
+                    data={"username": "demo-cashier", "pin": "112233"},
+                ))
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    self.request(
+                        base_url, "/api/demo/load", "POST", cashier["token"], {},
+                    )
+                self.assertEqual(error.exception.code, 403)
+                error.exception.close()
+                with app.get_conn() as conn:
+                    self.assertEqual(
+                        conn.execute("SELECT COUNT(*) FROM products").fetchone()[0], 0
+                    )
+                with self.request(
+                    base_url, "/api/demo/load", "POST", admin["token"], {},
+                ) as response:
+                    self.assertEqual(json.load(response)["inserted"], 5)
+                tiers = app.get_dashboard_data()["expiry_alerts"]
+                self.assertTrue(tiers["red"])
+                self.assertTrue(tiers["orange"])
+                self.assertTrue(tiers["yellow"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=3)
+        finally:
+            app.DB_PATH = original_db_path
+
+    def test_license_manager_trial_offline_grace_and_expiry(self):
+        trial_start = app.datetime(2030, 1, 1)
+        with app.get_conn() as conn:
+            conn.execute(
+                "UPDATE license_state SET status = 'TRIAL', last_verified_at = NULL, "
+                "trial_started_at = ? WHERE singleton_id = 1",
+                (trial_start.isoformat(),),
+            )
+        manager = app.LicenseManager()
+        self.assertTrue(manager.is_active(trial_start + app.timedelta(days=13)))
+        self.assertFalse(manager.is_active(trial_start + app.timedelta(days=15)))
+
+        verified = app.datetime(2030, 2, 1)
+        with app.get_conn() as conn:
+            conn.execute(
+                "UPDATE license_state SET status = 'ACTIVE', last_verified_at = ?, "
+                "trial_started_at = ? WHERE singleton_id = 1",
+                (verified.isoformat(), (verified - app.timedelta(days=60)).isoformat()),
+            )
+        self.assertTrue(manager.is_active(verified + app.timedelta(days=29)))
+        self.assertFalse(manager.is_active(verified + app.timedelta(days=31)))
+
+    def test_setup_completion_persists_settings_and_replaces_admin_credentials(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with self.request(
+                base_url, "/api/setup/complete", "POST", self.admin_token,
+                {
+                    "store_name": "North Market",
+                    "language": "en",
+                    "currency_code": "USD",
+                    "vat_percent": 5,
+                    "username": "owner-new",
+                    "pin": "987654",
+                },
+            ) as response:
+                result = json.load(response)
+            self.assertEqual(result["settings"]["setup_completed"], "1")
+            self.assertEqual(result["username"], "owner-new")
+            self.assertEqual(app.authenticate_user("owner-new", "987654")["role"], "ADMIN")
+            settings = app.get_store_settings()
+            self.assertEqual(settings["store_name"], "North Market")
+            self.assertEqual(settings["language"], "en")
+            self.assertEqual(settings["currency_code"], "USD")
+            self.assertEqual(settings["setup_completed"], "1")
         finally:
             server.shutdown()
             server.server_close()

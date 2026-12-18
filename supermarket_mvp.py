@@ -11,23 +11,62 @@
 from datetime import date, datetime, timedelta
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import csv
+import hashlib
 import hmac
-import ipaddress
+import io
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import socket
 import sqlite3
+import sys
+import tempfile
+import time
 from collections.abc import Generator
 import urllib.parse
 import uuid
 import webbrowser
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "supermarket.db")
+def resolve_database_path() -> str:
+    configured_directory = os.environ.get("SUPERMARKET_DATA_DIR")
+    if configured_directory:
+        os.makedirs(configured_directory, exist_ok=True)
+        return os.path.join(os.path.abspath(configured_directory), "supermarket.db")
+
+    if getattr(sys, "frozen", False):
+        executable_directory = os.path.dirname(os.path.abspath(sys.executable))
+        try:
+            with tempfile.NamedTemporaryFile(dir=executable_directory, delete=True):
+                pass
+            return os.path.join(executable_directory, "supermarket.db")
+        except OSError:
+            local_app_data = os.environ.get("LOCALAPPDATA") or os.path.join(
+                os.path.expanduser("~"), "AppData", "Local"
+            )
+            data_directory = os.path.join(local_app_data, "SuperMarketPOS")
+            os.makedirs(data_directory, exist_ok=True)
+            return os.path.join(data_directory, "supermarket.db")
+
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "supermarket.db")
+
+
+DB_PATH = resolve_database_path()
 PORT = 8000
-SESSION_TOKEN = ""
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
+PIN_ITERATIONS = 260_000
+LEMON_STORE_ID = os.environ.get("LEMON_STORE_ID", "")
+LEMON_PRODUCT_ID = os.environ.get("LEMON_PRODUCT_ID", "")
+LEMON_VARIANT_ID = os.environ.get("LEMON_VARIANT_ID", "")
+logger = logging.getLogger(__name__)
+
+
+class ConflictError(Exception):
+    pass
 
 
 @contextmanager
@@ -174,10 +213,13 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS sales (
               id TEXT PRIMARY KEY,
               total_amount REAL NOT NULL,
+              subtotal REAL NOT NULL DEFAULT 0,
+              vat_amount REAL NOT NULL DEFAULT 0,
               total_cost REAL NOT NULL,
               created_at TEXT NOT NULL,
               status TEXT NOT NULL DEFAULT 'COMPLETED',
-              voided_at TEXT
+              voided_at TEXT,
+              user_id TEXT REFERENCES users(id)
             );
 
             CREATE TABLE IF NOT EXISTS sale_items (
@@ -222,6 +264,36 @@ def init_db() -> None:
               note TEXT NOT NULL DEFAULT '',
               created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS users (
+              id TEXT PRIMARY KEY,
+              username TEXT NOT NULL UNIQUE,
+              pin_hash TEXT NOT NULL,
+              role TEXT NOT NULL CHECK(role IN ('ADMIN', 'CASHIER', 'WORKER')),
+              is_active INTEGER NOT NULL DEFAULT 1,
+              created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS sessions (
+              token_hash TEXT PRIMARY KEY,
+              user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              role TEXT NOT NULL CHECK(role IN ('ADMIN', 'CASHIER', 'WORKER')),
+              created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS store_settings (
+              setting_key TEXT PRIMARY KEY,
+              setting_value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS license_state (
+              singleton_id INTEGER PRIMARY KEY CHECK(singleton_id = 1),
+              license_key TEXT NOT NULL DEFAULT '',
+              instance_id TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'TRIAL',
+              last_verified_at TEXT,
+              trial_started_at TEXT NOT NULL
+            );
             """
         )
 
@@ -234,10 +306,133 @@ def init_db() -> None:
             conn.execute("ALTER TABLE sales ADD COLUMN status TEXT NOT NULL DEFAULT 'COMPLETED'")
         if "voided_at" not in sales_columns:
             conn.execute("ALTER TABLE sales ADD COLUMN voided_at TEXT")
+        if "subtotal" not in sales_columns:
+            conn.execute("ALTER TABLE sales ADD COLUMN subtotal REAL NOT NULL DEFAULT 0")
+            conn.execute("UPDATE sales SET subtotal = total_amount")
+        if "vat_amount" not in sales_columns:
+            conn.execute("ALTER TABLE sales ADD COLUMN vat_amount REAL NOT NULL DEFAULT 0")
+        if "user_id" not in sales_columns:
+            conn.execute("ALTER TABLE sales ADD COLUMN user_id TEXT REFERENCES users(id)")
 
-        count = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
-        if count == 0:
-            seed_demo_data(conn)
+        conn.executemany(
+            "INSERT OR IGNORE INTO store_settings (setting_key, setting_value) VALUES (?, ?)",
+            (
+                ("store_name", "السوبر ماركت"),
+                ("vat_percent", "0"),
+                ("receipt_width", "80mm"),
+                ("language", "ar"),
+                ("currency_code", "EGP"),
+                ("setup_completed", "0"),
+            ),
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO license_state (
+              singleton_id, license_key, instance_id, status, trial_started_at
+            ) VALUES (1, '', ?, 'TRIAL', ?)
+            """,
+            (str(uuid.uuid4()), datetime.now().isoformat(timespec="seconds")),
+        )
+
+        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            configured_pin = os.environ.get("SUPERMARKET_ADMIN_PIN", "").strip()
+            admin_pin = configured_pin or f"{secrets.randbelow(100_000_000):08d}"
+            create_user(conn, "admin", admin_pin, "ADMIN")
+            if not configured_pin:
+                print(f"First-run admin setup PIN: {admin_pin}", flush=True)
+
+def hash_pin(pin: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, PIN_ITERATIONS)
+    return f"{PIN_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_pin(pin: str, stored_hash: str) -> bool:
+    try:
+        iterations_text, salt_hex, digest_hex = stored_hash.split("$", 2)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256", pin.encode("utf-8"), bytes.fromhex(salt_hex), int(iterations_text)
+        )
+        return hmac.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, TypeError):
+        return False
+
+
+def create_user(
+    conn: sqlite3.Connection, username: str, pin: str, role: str
+) -> dict:
+    clean_username = str(username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}", clean_username):
+        raise ValueError("اسم المستخدم يجب أن يتكون من 3 إلى 40 حرفاً أو رقماً")
+    if not isinstance(pin, str) or len(pin) < 4 or len(pin) > 128:
+        raise ValueError("رمز الدخول يجب أن يتكون من 4 أحرف على الأقل")
+    if not isinstance(role, str) or role not in {"ADMIN", "CASHIER", "WORKER"}:
+        raise ValueError("الدور غير صحيح")
+    user_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO users (id, username, pin_hash, role, created_at) VALUES (?, ?, ?, ?, ?)",
+        (user_id, clean_username, hash_pin(pin), role, datetime.now().isoformat(timespec="seconds")),
+    )
+    return {"id": user_id, "username": clean_username, "role": role}
+
+
+def create_managed_user(username: str, pin: str, role: str) -> dict:
+    if not isinstance(role, str) or role not in {"CASHIER", "WORKER"}:
+        raise ValueError("يمكن إنشاء حساب كاشير أو عامل فقط")
+    with get_conn() as conn:
+        if conn.execute(
+            "SELECT 1 FROM users WHERE username = ?", (str(username or "").strip(),)
+        ).fetchone():
+            raise ValueError("اسم المستخدم مسجل بالفعل")
+        return create_user(conn, username, pin, role)
+
+
+def authenticate_user(username: str, pin: str) -> dict | None:
+    with get_conn() as conn:
+        user = conn.execute(
+            "SELECT id, username, pin_hash, role FROM users WHERE username = ? AND is_active = 1",
+            (str(username or "").strip(),),
+        ).fetchone()
+        if not user or not verify_pin(str(pin or ""), user["pin_hash"]):
+            return None
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, role, created_at) VALUES (?, ?, ?, ?)",
+            (
+                hashlib.sha256(token.encode("ascii")).hexdigest(),
+                user["id"],
+                user["role"],
+                datetime.now().isoformat(timespec="seconds"),
+            ),
+        )
+        return {
+            "token": token,
+            "user_id": user["id"],
+            "username": user["username"],
+            "role": user["role"],
+        }
+
+
+def get_session(token: str) -> dict | None:
+    if not token:
+        return None
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with get_conn() as conn:
+        session = conn.execute(
+            """
+            SELECT s.user_id, u.username, u.role
+            FROM sessions s JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ? AND u.is_active = 1 AND s.role = u.role
+            """,
+            (token_hash,),
+        ).fetchone()
+        return dict(session) if session else None
+
+
+def revoke_session(token: str) -> None:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with get_conn() as conn:
+        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
 
 def seed_demo_data(conn: sqlite3.Connection) -> None:
@@ -602,7 +797,9 @@ def transfer_to_floor(barcode: str, quantity: int, unit_type: str = "pack") -> d
         return {"message": message}
 
 
-def process_sale(items: list[dict], payment_type: str = "cash") -> dict:
+def process_sale(
+    items: list[dict], payment_type: str = "cash", user_id: str | None = None
+) -> dict:
     if not items:
         raise ValueError("الفاتورة فارغة")
     if payment_type not in {"cash", "credit"}:
@@ -623,14 +820,27 @@ def process_sale(items: list[dict], payment_type: str = "cash") -> dict:
     now_iso = datetime.now().isoformat(timespec="seconds")
     cutoff_block = (date.today() + timedelta(days=1)).isoformat()
     sale_id = str(uuid.uuid4())
-    total_amount = 0.0
+    subtotal = Decimal("0.00")
     total_cost = 0.0
-    warnings = []
+    receipt_items = []
 
     with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        settings = get_store_settings(conn)
+        try:
+            vat_percent = Decimal(settings["vat_percent"])
+        except (InvalidOperation, KeyError) as exc:
+            raise ValueError("إعداد نسبة الضريبة غير صالح") from exc
+        if not vat_percent.is_finite() or vat_percent < 0 or vat_percent > 100:
+            raise ValueError("إعداد نسبة الضريبة غير صالح")
         conn.execute(
-            "INSERT INTO sales (id, total_amount, total_cost, payment_type, created_at) VALUES (?, 0, 0, ?, ?)",
-            (sale_id, payment_type, now_iso),
+            """
+            INSERT INTO sales (
+              id, total_amount, subtotal, vat_amount, total_cost,
+              payment_type, created_at, user_id
+            ) VALUES (?, 0, 0, 0, 0, ?, ?, ?)
+            """,
+            (sale_id, payment_type, now_iso, user_id),
         )
         for item, qty in validated_items:
             barcode = str(item["barcode"]).strip()
@@ -649,8 +859,14 @@ def process_sale(items: list[dict], payment_type: str = "cash") -> dict:
                 (prod["id"], cutoff_block),
             ).fetchall()
 
+            available_floor = sum(max(0, batch["floor_qty"]) for batch in valid_batches)
             if not valid_batches:
                 raise ValueError(f"الصنف ({prod['name']}) محظور بيعه لانتهاء أو قرب انتهاء صلاحيته خلال 24 ساعة")
+            if available_floor < qty:
+                raise ValueError(
+                    f"رصيد الصالة الصالح للبيع من ({prod['name']}) غير كافٍ "
+                    f"(المتاح {available_floor}، المطلوب {qty})"
+                )
 
             remaining = qty
             for b in valid_batches:
@@ -659,7 +875,12 @@ def process_sale(items: list[dict], payment_type: str = "cash") -> dict:
                 if b["floor_qty"] <= 0:
                     continue
                 take = min(b["floor_qty"], remaining)
-                conn.execute("UPDATE batches SET floor_qty = floor_qty - ? WHERE id = ?", (take, b["id"]))
+                updated = conn.execute(
+                    "UPDATE batches SET floor_qty = floor_qty - ? WHERE id = ? AND floor_qty >= ?",
+                    (take, b["id"], take),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("تغير رصيد الصالة؛ حدّث البيانات وحاول مرة أخرى")
                 conn.execute(
                     "INSERT INTO inventory_ledger (id, batch_id, product_id, location, move_type, qty_delta, note, created_at) VALUES (?, ?, ?, 'FLOOR_DISPLAY', 'SALE_OUT', ?, 'بيع كاشير', ?)",
                     (str(uuid.uuid4()), b["id"], prod["id"], -take, now_iso),
@@ -668,36 +889,50 @@ def process_sale(items: list[dict], payment_type: str = "cash") -> dict:
                     "INSERT INTO sale_items (id, sale_id, product_id, batch_id, qty, unit_price, unit_cost) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (str(uuid.uuid4()), sale_id, prod["id"], b["id"], take, prod["sell_price"], prod["cost_price"]),
                 )
-                total_amount += take * prod["sell_price"]
+                subtotal += Decimal(str(prod["sell_price"])) * take
                 total_cost += take * prod["cost_price"]
                 remaining -= take
+            receipt_items.append({
+                "name": prod["name"],
+                "barcode": prod["barcode"],
+                "qty": qty,
+                "unit_price": round(float(prod["sell_price"]), 2),
+                "line_total": round(float(Decimal(str(prod["sell_price"])) * qty), 2),
+            })
 
-            # إذا بقي جزء لم يُغطَّ برصيد الصالة: لا نوقف الكاشير، نسجل رصيد صالة سالب مؤقت وننبه المدير
-            if remaining > 0:
-                target_batch = valid_batches[0]
-                conn.execute("UPDATE batches SET floor_qty = floor_qty - ? WHERE id = ?", (remaining, target_batch["id"]))
-                conn.execute(
-                    "INSERT INTO inventory_ledger (id, batch_id, product_id, location, move_type, qty_delta, note, created_at) VALUES (?, ?, ?, 'FLOOR_DISPLAY', 'SALE_OUT', ?, 'بيع برصيد صالة سالب مؤقت', ?)",
-                    (str(uuid.uuid4()), target_batch["id"], prod["id"], -remaining, now_iso),
-                )
-                conn.execute(
-                    "INSERT INTO sale_items (id, sale_id, product_id, batch_id, qty, unit_price, unit_cost) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (str(uuid.uuid4()), sale_id, prod["id"], target_batch["id"], remaining, prod["sell_price"], prod["cost_price"]),
-                )
-                total_amount += remaining * prod["sell_price"]
-                total_cost += remaining * prod["cost_price"]
-                warnings.append(f"تنبيه: ({prod['name']}) تم بيعه برصيد صالة سالب — يرجى تسجيل التحويل من المخزن.")
-
+        subtotal = subtotal.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        vat_amount = (subtotal * vat_percent / Decimal("100")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        total_amount = (subtotal + vat_amount).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
         conn.execute(
-            "UPDATE sales SET total_amount = ?, total_cost = ?, status = 'COMPLETED' WHERE id = ?",
-            (round(total_amount, 2), round(total_cost, 2), sale_id),
+            """
+            UPDATE sales
+            SET subtotal = ?, vat_amount = ?, total_amount = ?, total_cost = ?,
+                status = 'COMPLETED'
+            WHERE id = ?
+            """,
+            (
+                float(subtotal),
+                float(vat_amount),
+                float(total_amount),
+                round(total_cost, 2),
+                sale_id,
+            ),
         )
 
     return {
         "sale_id": sale_id,
-        "total_amount": round(total_amount, 2),
-        "profit": round(total_amount - total_cost, 2),
-        "warnings": warnings,
+        "subtotal": float(subtotal),
+        "vat_amount": float(vat_amount),
+        "total_amount": float(total_amount),
+        "profit": round(float(subtotal) - total_cost, 2),
+        "items": receipt_items,
+        "payment_type": payment_type,
+        "created_at": now_iso,
+        "store": settings,
     }
 
 
@@ -1030,6 +1265,479 @@ def record_worker_payment(worker_id: str, amount: float, note: str = "") -> dict
     }
 
 
+def get_store_settings(conn: sqlite3.Connection | None = None) -> dict:
+    if conn is not None:
+        rows = conn.execute(
+            "SELECT setting_key, setting_value FROM store_settings"
+        ).fetchall()
+        return {row["setting_key"]: row["setting_value"] for row in rows}
+    with get_conn() as db:
+        return get_store_settings(db)
+
+
+def update_store_settings(
+    store_name: object | None,
+    vat_percent: object | None,
+    receipt_width: object | None,
+    language: object | None = None,
+    currency_code: object | None = None,
+    conn: sqlite3.Connection | None = None,
+) -> dict:
+    current = get_store_settings(conn)
+    clean_name = str(store_name if store_name is not None else current.get("store_name", "")).strip()
+    if not clean_name or len(clean_name) > 120:
+        raise ValueError("اسم المتجر مطلوب ويجب ألا يتجاوز 120 حرفاً")
+    try:
+        vat = Decimal(str(
+            vat_percent if vat_percent is not None else current.get("vat_percent", "0")
+        ))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError("نسبة الضريبة يجب أن تكون رقماً بين 0 و100") from exc
+    if not vat.is_finite() or vat < 0 or vat > 100:
+        raise ValueError("نسبة الضريبة يجب أن تكون رقماً بين 0 و100")
+    selected_width = receipt_width if receipt_width is not None else current.get("receipt_width", "80mm")
+    if selected_width not in {"58mm", "80mm"}:
+        raise ValueError("عرض الإيصال يجب أن يكون 58mm أو 80mm")
+    selected_language = language if language is not None else current.get("language", "ar")
+    if selected_language not in {"ar", "en"}:
+        raise ValueError("لغة الواجهة يجب أن تكون ar أو en")
+    selected_currency = str(
+        currency_code if currency_code is not None else current.get("currency_code", "EGP")
+    ).strip()
+    if not selected_currency or len(selected_currency) > 12:
+        raise ValueError("رمز العملة مطلوب ويجب ألا يتجاوز 12 حرفاً")
+    if any(ord(character) < 32 or character in "<>&" for character in selected_currency):
+        raise ValueError("رمز العملة يحتوي على أحرف غير مسموحة")
+    if selected_currency.upper() in {"USD", "SAR", "AED", "EGP"}:
+        selected_currency = selected_currency.upper()
+    values = {
+        "store_name": clean_name,
+        "vat_percent": format(vat.normalize(), "f"),
+        "receipt_width": selected_width,
+        "language": selected_language,
+        "currency_code": selected_currency,
+    }
+    if conn is not None:
+        conn.executemany(
+            "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES (?, ?)",
+            values.items(),
+        )
+    else:
+        with get_conn() as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES (?, ?)",
+                values.items(),
+            )
+    return values
+
+
+def complete_setup(
+    user_id: str,
+    store_name: object,
+    language: object,
+    currency_code: object,
+    vat_percent: object,
+    username: object,
+    pin: object,
+) -> dict:
+    clean_username = str(username or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}", clean_username):
+        raise ValueError("اسم المستخدم يجب أن يتكون من 3 إلى 40 حرفاً أو رقماً")
+    if not isinstance(pin, str) or len(pin) < 4 or len(pin) > 128:
+        raise ValueError("رمز الدخول يجب أن يتكون من 4 إلى 128 حرفاً")
+    with get_conn() as conn:
+        admin = conn.execute(
+            "SELECT id, role FROM users WHERE id = ? AND is_active = 1", (user_id,)
+        ).fetchone()
+        if not admin or admin["role"] != "ADMIN":
+            raise ValueError("يجب تسجيل الدخول بحساب مدير لإكمال الإعداد")
+        duplicate = conn.execute(
+            "SELECT 1 FROM users WHERE username = ? AND id <> ?",
+            (clean_username, user_id),
+        ).fetchone()
+        if duplicate:
+            raise ValueError("اسم المستخدم مسجل بالفعل")
+        settings = update_store_settings(
+            store_name, vat_percent, None, language, currency_code, conn
+        )
+        conn.execute(
+            "UPDATE users SET username = ?, pin_hash = ? WHERE id = ?",
+            (clean_username, hash_pin(pin), user_id),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO store_settings (setting_key, setting_value) VALUES ('setup_completed', '1')"
+        )
+    return {"username": clean_username, "settings": {**settings, "setup_completed": "1"}}
+
+
+def load_demo_data() -> dict:
+    with get_conn() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        products_count = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        if products_count:
+            raise ConflictError("توجد منتجات بالفعل؛ لم يتم تحميل بيانات تجريبية")
+        seed_demo_data(conn)
+        total = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        return {"inserted": total, "message": f"تم تحميل {total} أصناف تجريبية"}
+
+
+class LicenseManager:
+    TRIAL_DAYS = 14
+    OFFLINE_GRACE_DAYS = 30
+
+    def get_state(self) -> dict:
+        with get_conn() as conn:
+            row = conn.execute(
+                "SELECT license_key, instance_id, status, last_verified_at, trial_started_at "
+                "FROM license_state WHERE singleton_id = 1"
+            ).fetchone()
+            return dict(row) if row else {}
+
+    @staticmethod
+    def _parse_time(value: str | None) -> datetime | None:
+        try:
+            return datetime.fromisoformat(value) if value else None
+        except ValueError:
+            return None
+
+    def is_active(self, now: datetime | None = None) -> bool:
+        current_time = now or datetime.now()
+        state = self.get_state()
+        verified_at = self._parse_time(state.get("last_verified_at"))
+        if state.get("status") in {"ACTIVE", "LICENSED"} and verified_at:
+            if current_time - verified_at <= timedelta(days=self.OFFLINE_GRACE_DAYS):
+                return True
+        trial_started = self._parse_time(state.get("trial_started_at"))
+        return bool(
+            trial_started
+            and current_time < trial_started + timedelta(days=self.TRIAL_DAYS)
+        )
+
+    def get_status(self, now: datetime | None = None) -> dict:
+        current_time = now or datetime.now()
+        state = self.get_state()
+        trial_started = self._parse_time(state.get("trial_started_at"))
+        verified_at = self._parse_time(state.get("last_verified_at"))
+        trial_remaining = 0
+        if trial_started:
+            trial_remaining = max(
+                0,
+                math.ceil(
+                    (trial_started + timedelta(days=self.TRIAL_DAYS) - current_time).total_seconds()
+                    / 86400
+                ),
+            )
+        grace_remaining = 0
+        if verified_at:
+            grace_remaining = max(
+                0,
+                math.ceil(
+                    (verified_at + timedelta(days=self.OFFLINE_GRACE_DAYS) - current_time).total_seconds()
+                    / 86400
+                ),
+            )
+        if state.get("status") in {"ACTIVE", "LICENSED"} and self.is_active(current_time):
+            display_status = "LICENSED"
+        elif self.is_active(current_time):
+            display_status = "TRIAL"
+        else:
+            display_status = "EXPIRED"
+        return {
+            "status": display_status,
+            "is_active": self.is_active(current_time),
+            "instance_id": state.get("instance_id", ""),
+            "trial_started_at": state.get("trial_started_at"),
+            "trial_days_remaining": trial_remaining,
+            "last_verified_at": state.get("last_verified_at"),
+            "offline_grace_days_remaining": grace_remaining,
+        }
+
+    def verify_with_lemonsqueezy(self, license_key: str) -> dict:
+        raise NotImplementedError("Live Lemon Squeezy verification will be added in Step 2.")
+
+
+def get_product_lookup() -> list[dict]:
+    with get_conn() as conn:
+        products = conn.execute(
+            """
+            SELECT p.id, p.barcode, p.name, p.sell_price, p.base_unit, p.pack_unit,
+                   p.units_per_pack,
+                   COALESCE(SUM(b.wh_qty), 0) AS wh_total,
+                   COALESCE(SUM(b.floor_qty), 0) AS floor_total
+            FROM products p
+            LEFT JOIN batches b ON b.product_id = p.id
+            GROUP BY p.id ORDER BY p.name
+            """
+        ).fetchall()
+        return [dict(row) for row in products]
+
+
+def get_z_report(user_id: str | None = None, report_date: date | None = None) -> dict:
+    day = (report_date or date.today()).isoformat()
+    with get_conn() as conn:
+        user_filter = " AND user_id = ?" if user_id else ""
+        parameters: tuple = (day, user_id) if user_id else (day,)
+        completed = conn.execute(
+            f"""
+            SELECT
+              COALESCE(SUM(CASE WHEN payment_type = 'cash' THEN total_amount ELSE 0 END), 0) AS cash_sales,
+              COALESCE(SUM(CASE WHEN payment_type = 'credit' THEN total_amount ELSE 0 END), 0) AS credit_sales,
+              COALESCE(SUM(vat_amount), 0) AS vat_collected
+            FROM sales
+            WHERE status = 'COMPLETED' AND substr(created_at, 1, 10) = ?{user_filter}
+            """,
+            parameters,
+        ).fetchone()
+        voided_user_filter = " AND user_id = ?" if user_id else ""
+        void_parameters: tuple = (day, user_id) if user_id else (day,)
+        voided = conn.execute(
+            f"""
+            SELECT COUNT(*) AS count,
+                   COALESCE(SUM(total_amount), 0) AS total,
+                   COALESCE(SUM(CASE WHEN payment_type = 'cash' THEN total_amount ELSE 0 END), 0) AS cash_total
+            FROM sales
+            WHERE status = 'VOIDED' AND substr(COALESCE(voided_at, ''), 1, 10) = ?{voided_user_filter}
+            """,
+            void_parameters,
+        ).fetchone()
+    cash_sales = round(completed["cash_sales"], 2)
+    return {
+        "date": day,
+        "cash_sales": cash_sales,
+        "credit_sales": round(completed["credit_sales"], 2),
+        "vat_collected": round(completed["vat_collected"], 2),
+        "voided_invoices_count": voided["count"],
+        "voided_invoices_total": round(voided["total"], 2),
+        "net_drawer_cash": round(cash_sales - voided["cash_total"], 2),
+    }
+
+
+def get_sale_receipt(sale_id: str, user_id: str | None = None) -> dict:
+    with get_conn() as conn:
+        query = """
+            SELECT id, subtotal, vat_amount, total_amount, payment_type, created_at, user_id
+            FROM sales WHERE id = ?
+        """
+        params: tuple = (sale_id,)
+        if user_id:
+            query += " AND user_id = ?"
+            params = (sale_id, user_id)
+        sale = conn.execute(query, params).fetchone()
+        if not sale:
+            raise ValueError("الفاتورة غير موجودة")
+        items = conn.execute(
+            """
+            SELECT p.name, p.barcode, si.qty, si.unit_price,
+                   ROUND(si.qty * si.unit_price, 2) AS line_total
+            FROM sale_items si JOIN products p ON p.id = si.product_id
+            WHERE si.sale_id = ? ORDER BY si.id
+            """,
+            (sale_id,),
+        ).fetchall()
+        return {
+            "sale_id": sale["id"],
+            "subtotal": round(sale["subtotal"], 2),
+            "vat_amount": round(sale["vat_amount"], 2),
+            "total_amount": round(sale["total_amount"], 2),
+            "payment_type": sale["payment_type"],
+            "created_at": sale["created_at"],
+            "items": [dict(row) for row in items],
+            "store": get_store_settings(conn),
+        }
+
+
+def list_users() -> list[dict]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, username, role, is_active, created_at FROM users ORDER BY username"
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
+def deactivate_user(user_id: str) -> dict:
+    with get_conn() as conn:
+        user = conn.execute(
+            "SELECT id, role, is_active FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+        if not user:
+            raise ValueError("المستخدم غير موجود")
+        if user["role"] == "ADMIN":
+            raise ValueError("لا يمكن إلغاء حساب المدير من هذه الشاشة")
+        conn.execute("UPDATE users SET is_active = 0 WHERE id = ?", (user_id,))
+        conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+    return {"message": "تم إيقاف الحساب"}
+
+
+def import_products_csv(contents: bytes) -> dict:
+    try:
+        text = contents.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("يجب حفظ الملف بترميز UTF-8") from exc
+    reader = csv.DictReader(io.StringIO(text, newline=""))
+    required = {
+        "barcode", "name", "buy_price", "sell_price", "base_unit", "pack_unit",
+        "pack_size", "min_floor_qty", "min_wh_qty", "is_perishable",
+    }
+    if not reader.fieldnames or not required.issubset(set(reader.fieldnames)):
+        raise ValueError("أعمدة CSV المطلوبة غير موجودة")
+
+    inserted = 0
+    updated_or_skipped = 0
+    errors = []
+    seen_barcodes = set()
+    with get_conn() as conn:
+        for row_number, row in enumerate(reader, start=2):
+            try:
+                barcode = str(row.get("barcode") or "").strip()
+                name = str(row.get("name") or "").strip()
+                if not barcode or len(barcode) > 100 or not name or len(name) > 160:
+                    raise ValueError("الباركود مطلوب (حتى 100 حرف) والاسم مطلوب (حتى 160 حرفاً)")
+                if barcode in seen_barcodes:
+                    updated_or_skipped += 1
+                    raise ValueError("باركود مكرر داخل الملف")
+                seen_barcodes.add(barcode)
+                try:
+                    buy_price = float(row["buy_price"])
+                    sell_price = float(row["sell_price"])
+                    pack_size = int(row["pack_size"])
+                    min_floor_qty = int(row["min_floor_qty"])
+                    min_wh_qty = int(row["min_wh_qty"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("الأسعار والكميات يجب أن تكون أرقاماً صحيحة") from exc
+                if (
+                    not math.isfinite(buy_price) or buy_price <= 0
+                    or not math.isfinite(sell_price) or sell_price <= 0
+                    or pack_size <= 0 or min_floor_qty < 0 or min_wh_qty < 0
+                ):
+                    raise ValueError("تحقق من الأسعار والكميات المدخلة")
+                perishable_value = str(row["is_perishable"]).strip().lower()
+                if perishable_value in {"1", "true", "yes"}:
+                    is_perishable = 1
+                elif perishable_value in {"0", "false", "no"}:
+                    is_perishable = 0
+                else:
+                    raise ValueError("is_perishable يقبل 0 أو 1")
+                base_unit = str(row["base_unit"] or "").strip() or "قطعة"
+                pack_unit = str(row["pack_unit"] or "").strip() or "كرتونة"
+                if len(base_unit) > 40 or len(pack_unit) > 40:
+                    raise ValueError("وحدة الصنف والعبوة يجب ألا تتجاوز 40 حرفاً")
+                existing = conn.execute(
+                    "SELECT id FROM products WHERE barcode = ?", (barcode,)
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE products SET name = ?, cost_price = ?, sell_price = ?,
+                          base_unit = ?, pack_unit = ?, units_per_pack = ?,
+                          min_floor_qty = ?, min_wh_qty = ?, is_perishable = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            name, buy_price, sell_price, base_unit, pack_unit, pack_size,
+                            min_floor_qty, min_wh_qty, is_perishable, existing["id"],
+                        ),
+                    )
+                    updated_or_skipped += 1
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO products (
+                          id, barcode, name, cost_price, sell_price, base_unit, pack_unit,
+                          units_per_pack, min_floor_qty, min_wh_qty, is_perishable
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid.uuid4()), barcode, name, buy_price, sell_price,
+                            base_unit, pack_unit, pack_size, min_floor_qty, min_wh_qty,
+                            is_perishable,
+                        ),
+                    )
+                    inserted += 1
+            except ValueError as exc:
+                errors.append({"row": row_number, "error": str(exc)})
+    return {
+        "inserted": inserted,
+        "updated_or_skipped": updated_or_skipped,
+        "errors": errors,
+    }
+
+
+def create_backup_snapshot() -> str:
+    handle = tempfile.NamedTemporaryFile(prefix="supermarket-backup-", suffix=".db", delete=False)
+    snapshot_path = handle.name
+    handle.close()
+    try:
+        source = sqlite3.connect(DB_PATH)
+        destination = sqlite3.connect(snapshot_path)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+    except Exception:
+        logger.exception("Failed to create SQLite backup snapshot")
+        try:
+            os.unlink(snapshot_path)
+        except OSError:
+            logger.exception("Failed to remove incomplete SQLite backup snapshot")
+        raise
+    return snapshot_path
+
+
+def restore_database(contents: bytes, filename: str) -> None:
+    if not filename.lower().endswith(".db") or not contents.startswith(b"SQLite format 3\x00"):
+        raise ValueError("يجب رفع ملف SQLite بامتداد .db")
+    source_handle = tempfile.NamedTemporaryFile(
+        prefix="supermarket-restore-", suffix=".db", delete=False
+    )
+    source_path = source_handle.name
+    source_handle.write(contents)
+    source_handle.close()
+    safety_path = f"{DB_PATH}.pre-restore.db"
+    try:
+        uploaded = sqlite3.connect(source_path)
+        try:
+            integrity = uploaded.execute("PRAGMA quick_check").fetchone()
+            tables = {
+                row[0] for row in uploaded.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            required_tables = {
+                "products", "batches", "sales", "sale_items", "inventory_ledger",
+                "purchase_orders", "workers", "worker_payments",
+            }
+            if integrity is None or integrity[0] != "ok" or not required_tables.issubset(tables):
+                raise ValueError("ملف النسخة الاحتياطية غير صالح أو لا يحتوي جداول النظام")
+
+            safety = sqlite3.connect(safety_path)
+            current = sqlite3.connect(DB_PATH)
+            try:
+                current.backup(safety)
+            finally:
+                safety.close()
+                current.close()
+
+            destination = sqlite3.connect(DB_PATH)
+            try:
+                uploaded.backup(destination)
+            finally:
+                destination.close()
+        finally:
+            uploaded.close()
+        init_db()
+    except ValueError:
+        raise
+    except Exception:
+        logger.exception("Failed to restore SQLite database")
+        raise
+    finally:
+        try:
+            os.unlink(source_path)
+        except OSError:
+            logger.exception("Failed to remove temporary restore database")
+
+
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
@@ -1086,78 +1794,151 @@ HTML_PAGE = """<!DOCTYPE html>
     .replenishment-table { min-width:680px; }
     .replenishment-action { width:auto !important; min-width:140px; margin:0 !important; white-space:nowrap; font-size:13px !important; }
     .replenishment-action:disabled { background:#94a3b8; cursor:not-allowed; }
+    .login-bar { display:flex; flex-wrap:wrap; gap:8px; align-items:end; margin:12px 0; }
+    .login-bar input { max-width:220px; }
+    .login-bar .btn { width:auto; margin:0; }
+    .setup-wizard { position:fixed; inset:0; z-index:20; display:grid; place-items:center; padding:16px; background:#0f172a99; }
+    .setup-wizard[hidden] { display:none; }
+    .setup-card { width:min(520px, 100%); max-height:90vh; overflow:auto; background:var(--card); color:var(--txt); border:1px solid var(--brd); border-radius:12px; padding:20px; }
+    .setup-step[hidden] { display:none; }
+    #settings-custom-currency[hidden], #setup-custom-currency[hidden] { display:none; }
+    .cart-qty { display:flex; align-items:center; gap:4px; }
+    .cart-qty input { width:72px; padding:6px; text-align:center; }
+    .cart-qty button { min-width:32px; padding:6px; }
+    #receipt { display:none; }
+    .receipt { width:var(--receipt-width, 80mm); max-width:100%; margin:0 auto; color:#000; background:#fff; font:12px/1.35 Arial,sans-serif; }
+    .receipt h2, .receipt p { text-align:center; margin:4px 0; }
+    .receipt table { font-size:11px; }
+    .receipt th, .receipt td { padding:3px; border-bottom:1px dashed #888; color:#000; }
+    @media print {
+      @page { margin:3mm; }
+      body * { visibility:hidden !important; }
+      #receipt, #receipt * { visibility:visible !important; }
+      #receipt { display:block !important; position:absolute; inset:0 auto auto 0; width:var(--receipt-width, 80mm); }
+      .receipt { width:var(--receipt-width, 80mm); }
+    }
   </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <button id="theme-toggle" class="tab-btn" type="button" onclick="toggleTheme()">🌙 الوضع الليلي</button>
-    <h1>نظام السوبر ماركت ثنائي النطاق (Offline-First MVP)</h1>
+    <button id="theme-toggle" class="tab-btn" type="button" onclick="toggleTheme()" data-i18n="theme.dark">🌙 الوضع الليلي</button>
+    <button id="language-toggle" class="tab-btn" type="button" onclick="toggleLanguage()">EN</button>
+    <h1 data-i18n="app.title">نظام السوبر ماركت ثنائي النطاق (Offline-First MVP)</h1>
     <div class="tabs">
-      <button class="tab-btn active" onclick="showTab('pos', this)">1. شاشة الكاشير</button>
-      <button class="tab-btn" onclick="showTab('worker', this)">2. موبايل العامل (المخزن والصالة)</button>
-      <button class="tab-btn" onclick="showTab('manager', this)">3. لوحة المدير والصلاحية</button>
-      <button class="tab-btn" onclick="showTab('workers', this)">4. حساب العمال</button>
-      <button class="tab-btn" onclick="showTab('orders', this)">5. الطلبيات</button>
+      <button class="tab-btn" data-roles="ADMIN,CASHIER" onclick="showTab('pos', this)" data-i18n="tab.pos">1. شاشة الكاشير</button>
+      <button class="tab-btn" data-roles="ADMIN,WORKER" onclick="showTab('worker', this)" data-i18n="tab.worker">2. موبايل العامل (المخزن والصالة)</button>
+      <button class="tab-btn" data-roles="ADMIN" onclick="showTab('manager', this)" data-i18n="tab.manager">3. لوحة المدير والصلاحية</button>
+      <button class="tab-btn" data-roles="ADMIN" onclick="showTab('workers', this)" data-i18n="tab.workers">4. حساب العمال</button>
+      <button class="tab-btn" data-roles="ADMIN" onclick="showTab('orders', this)" data-i18n="tab.orders">5. الطلبيات</button>
     </div>
   </header>
-  <div id="pairing-box" class="box pairing" hidden>
+  <div id="login-box" class="box login-bar">
     <div>
-      <label for="pairing-token">رمز الربط لعرض بيانات اللوحة وإجراء التعديلات</label>
-      <input id="pairing-token" type="password" autocomplete="off" placeholder="أدخل رمز الربط للسماح بالتعديلات" />
+      <label for="login-username" data-i18n="login.username">اسم المستخدم</label>
+      <input id="login-username" autocomplete="username" value="admin" />
     </div>
-    <button class="btn" type="button" onclick="saveSessionToken()">حفظ الرمز على هذا الجهاز</button>
-    <span id="pairing-msg">يلزم رمز الربط لعرض بيانات اللوحة وإجراء التعديلات.</span>
+    <div>
+      <label for="login-pin" data-i18n="login.pin">رمز الدخول</label>
+      <input id="login-pin" type="password" autocomplete="current-password" />
+    </div>
+    <button id="login-button" class="btn" type="button" onclick="login()" data-i18n="login.submit">دخول</button>
+    <button id="logout-button" class="btn" type="button" onclick="logout()" data-i18n="login.logout" hidden>تسجيل الخروج</button>
+    <span id="login-msg" aria-live="polite" data-i18n="login.prompt">سجّل الدخول للمتابعة.</span>
+  </div>
+
+  <div id="setup-wizard" class="setup-wizard" hidden role="dialog" aria-modal="true" aria-labelledby="setup-title">
+    <div class="setup-card">
+      <h2 id="setup-title" data-i18n="setup.title">إعداد المتجر لأول مرة</h2>
+      <p id="setup-step-label" data-i18n="setup.step1">الخطوة 1 من 3: بيانات المتجر</p>
+      <div class="setup-step" data-setup-step="1">
+        <label for="setup-store-name" data-i18n="settings.store">اسم المتجر</label>
+        <input id="setup-store-name" maxlength="120" />
+      </div>
+      <div class="setup-step" data-setup-step="2" hidden>
+        <label for="setup-language" data-i18n="settings.language">لغة الواجهة</label>
+        <select id="setup-language">
+          <option value="ar" data-i18n="language.ar">العربية</option>
+          <option value="en" data-i18n="language.en">English</option>
+        </select>
+        <label for="setup-currency" data-i18n="settings.currency">العملة</label>
+        <select id="setup-currency" onchange="toggleCustomCurrency('setup')">
+          <option value="EGP">EGP — ج.م</option>
+          <option value="USD">USD — $</option>
+          <option value="SAR">SAR — ر.س</option>
+          <option value="AED">AED — د.إ</option>
+          <option value="custom" data-i18n="currency.custom">رمز مخصص</option>
+        </select>
+        <input id="setup-custom-currency" maxlength="12" placeholder="مثال: €" hidden />
+        <label for="setup-vat" data-i18n="settings.vat">ضريبة القيمة المضافة (%)</label>
+        <input id="setup-vat" type="number" min="0" max="100" step="0.01" value="0" />
+      </div>
+      <div class="setup-step" data-setup-step="3" hidden>
+        <label for="setup-username" data-i18n="login.username">اسم المستخدم</label>
+        <input id="setup-username" maxlength="40" autocomplete="username" />
+        <label for="setup-pin" data-i18n="setup.adminPin">رمز المدير الجديد (4 أحرف على الأقل)</label>
+        <input id="setup-pin" type="password" autocomplete="new-password" />
+      </div>
+      <div id="setup-message" aria-live="polite"></div>
+      <div class="login-bar">
+        <button id="setup-back" class="btn" type="button" onclick="moveSetup(-1)" data-i18n="common.back">السابق</button>
+        <button id="setup-next" class="btn" type="button" onclick="moveSetup(1)" data-i18n="common.next">التالي</button>
+        <button id="setup-finish" class="btn" type="button" onclick="finishSetup()" data-i18n="setup.finish" hidden>إكمال الإعداد</button>
+      </div>
+    </div>
   </div>
 
   <!-- 1. POS -->
   <section id="pos" class="panel active">
     <div class="grid2">
       <div class="box">
-        <h3>البحث عن صنف للبيع</h3>
-        <label>اسم الصنف أو الباركود (جرب: 6221002 أو مكرونة)</label>
-        <input id="pos-search" placeholder="اكتب اسم الصنف أو امسح الباركود..." oninput="renderProductMatches()" onkeydown="if(event.key==='Enter') addToCart()" />
+        <h3 data-i18n="pos.searchTitle">البحث عن صنف للبيع</h3>
+        <label data-i18n="pos.searchLabel">اسم الصنف أو الباركود (جرب: 6221002 أو مكرونة)</label>
+        <input id="pos-search" data-i18n-placeholder="pos.searchPlaceholder" placeholder="اكتب اسم الصنف أو امسح الباركود..." oninput="renderProductMatches()" onkeydown="if(event.key==='Enter') addToCart()" />
         <div id="product-results" class="product-results"></div>
-        <label>الكمية</label>
+        <label data-i18n="pos.quantity">الكمية</label>
         <input id="pos-qty" type="number" value="1" min="1" />
-        <button class="btn" onclick="addToCart()">إضافة للفاتورة</button>
+        <button class="btn" onclick="addToCart()" data-i18n="pos.add">إضافة للفاتورة</button>
         <div id="pos-msg"></div>
       </div>
       <div class="box">
-        <h3>الفاتورة الحالية</h3>
+        <h3 data-i18n="pos.receipt">الفاتورة الحالية</h3>
         <table>
-          <thead><tr><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr></thead>
+          <thead><tr><th data-i18n="pos.product">الصنف</th><th data-i18n="pos.quantity">الكمية</th><th data-i18n="pos.price">السعر</th><th data-i18n="pos.total">الإجمالي</th></tr></thead>
           <tbody id="cart-body"></tbody>
         </table>
-        <button class="btn" style="background:#64748b" onclick="clearCart()">مسح الفاتورة الحالية</button>
-        <p style="font-size:18px; font-weight:800; margin-top:12px;">الإجمالي: <span id="cart-total">0</span> جنيه</p>
-        <label for="payment-type">طريقة الدفع</label>
+        <button class="btn" style="background:#64748b" onclick="clearCart()" data-i18n="pos.clear">مسح الفاتورة الحالية</button>
+        <p style="font-size:18px; font-weight:800; margin-top:12px;"><span data-i18n="pos.total">الإجمالي</span>: <span id="cart-total">0</span></p>
+        <label for="payment-type" data-i18n="pos.payment">طريقة الدفع</label>
         <select id="payment-type">
-          <option value="cash">دفع فوري</option>
-          <option value="credit">آجل</option>
+          <option value="cash" data-i18n="pos.cash">دفع فوري</option>
+          <option value="credit" data-i18n="pos.credit">آجل</option>
         </select>
-        <button class="btn" style="background:#1d4ed8" onclick="checkout()">إتمام البيع وخصم من الصالة</button>
+        <button class="btn" style="background:#1d4ed8" onclick="checkout()" data-i18n="pos.checkout">إتمام البيع وخصم من الصالة</button>
+        <button class="btn" type="button" onclick="loadZReport()" data-i18n="pos.zReport">ملخص الوردية (Z)</button>
+        <div id="z-report" aria-live="polite"></div>
       </div>
     </div>
   </section>
+  <section id="receipt" aria-live="polite"></section>
 
   <!-- 2. Worker -->
   <section id="worker" class="panel">
     <div class="grid2">
       <div class="box">
-        <h3>أ) استلام طلبية جديدة للمخزن الخلفي</h3>
-        <label>الباركود</label>
+        <h3 data-i18n="stock.receiveTitle">أ) استلام طلبية جديدة للمخزن الخلفي</h3>
+        <label data-i18n="stock.barcode">الباركود</label>
         <input id="rcv-barcode" placeholder="مثال: 6221001" />
-        <label>عدد الكراتين</label>
+        <label data-i18n="stock.packs">عدد الكراتين</label>
         <input id="rcv-packs" type="number" value="1" min="1" />
-        <label>تاريخ انتهاء الصلاحية</label>
+        <label data-i18n="stock.expiry">تاريخ انتهاء الصلاحية</label>
         <input id="rcv-exp" type="date" />
-        <button class="btn" onclick="receiveStock()">تسجيل في المخزن الخلفي</button>
+        <button class="btn" onclick="receiveStock()" data-i18n="stock.receive">تسجيل في المخزن الخلفي</button>
         <div id="rcv-msg"></div>
       </div>
       <div class="box">
-        <h3>ب) سحب وحدة أو كرتونة لصالة العرض</h3>
-        <label for="trn-search">ابحث باسم المنتج أو امسح الباركود</label>
+        <h3 data-i18n="stock.transferTitle">ب) سحب وحدة أو كرتونة لصالة العرض</h3>
+        <label for="trn-search" data-i18n="stock.search">ابحث باسم المنتج أو امسح الباركود</label>
         <input id="trn-search" placeholder="مثال: زيت عافية أو 6221003" oninput="renderTransferMatches()" onkeydown="if(event.key==='Enter') selectTransferProductByQuery()" />
         <div id="trn-product-results" class="product-results"></div>
         <div id="trn-product-details" class="alert ok" hidden></div>
@@ -1168,7 +1949,7 @@ HTML_PAGE = """<!DOCTYPE html>
         </select>
         <label id="trn-qty-label" for="trn-qty">الكمية</label>
         <input id="trn-qty" type="number" value="1" min="1" disabled />
-        <button id="trn-submit" class="btn" style="background:#0369a1" onclick="transferStock()" disabled>تحويل لصالة العرض</button>
+        <button id="trn-submit" class="btn" style="background:#0369a1" onclick="transferStock()" data-i18n="stock.transfer" disabled>تحويل لصالة العرض</button>
         <div id="trn-msg"></div>
       </div>
     </div>
@@ -1185,31 +1966,31 @@ HTML_PAGE = """<!DOCTYPE html>
   <!-- 3. Manager -->
   <section id="manager" class="panel">
     <div class="kpi-row">
-      <div class="kpi"><div>عدد الفواتير</div><div class="val" id="kpi-cnt">0</div></div>
-      <div class="kpi"><div>إجمالي المبيعات</div><div class="val" id="kpi-rev">0 ج</div></div>
-      <div class="kpi"><div>مبيعات دفع فوري</div><div class="val" id="kpi-cash">0 ج</div></div>
-      <div class="kpi"><div>مبيعات آجل</div><div class="val" id="kpi-credit">0 ج</div></div>
-      <div class="kpi"><div>صافي الربح الفعلي</div><div class="val" id="kpi-prf">0 ج</div></div>
+      <div class="kpi"><div data-i18n="manager.invoiceCount">عدد الفواتير</div><div class="val" id="kpi-cnt">0</div></div>
+      <div class="kpi"><div data-i18n="manager.revenue">إجمالي المبيعات</div><div class="val" id="kpi-rev">0</div></div>
+      <div class="kpi"><div data-i18n="manager.cash">مبيعات دفع فوري</div><div class="val" id="kpi-cash">0</div></div>
+      <div class="kpi"><div data-i18n="manager.credit">مبيعات آجل</div><div class="val" id="kpi-credit">0</div></div>
+      <div class="kpi"><div data-i18n="manager.netProfit">صافي الربح الفعلي</div><div class="val" id="kpi-prf">0</div></div>
     </div>
 
     <div id="replenishment-msg" aria-live="polite"></div>
     <div class="grid2 replenishment-grid">
       <section class="box replenishment-card supplier-reorder">
-        <h3>إعادة الطلب من المورد</h3>
-        <p class="replenishment-help">الأصناف التي انخفض مخزونها الرئيسي عن حد إعادة الطلب.</p>
+        <h3 data-i18n="manager.supplierReorder">إعادة الطلب من المورد</h3>
+        <p class="replenishment-help" data-i18n="manager.supplierHelp">الأصناف التي انخفض مخزونها الرئيسي عن حد إعادة الطلب.</p>
         <div class="table-scroll">
           <table class="replenishment-table">
-            <thead><tr><th>الصنف</th><th>المخزون الحالي</th><th>الحد الأدنى</th><th>الكمية المقترحة</th><th>المورد المعروف</th><th>الإجراء</th></tr></thead>
+            <thead><tr><th data-i18n="table.product">الصنف</th><th data-i18n="table.currentStock">المخزون الحالي</th><th data-i18n="table.minimum">الحد الأدنى</th><th data-i18n="table.suggested">الكمية المقترحة</th><th data-i18n="table.supplier">المورد المعروف</th><th data-i18n="table.action">الإجراء</th></tr></thead>
             <tbody id="supplier-reorder-body"></tbody>
           </table>
         </div>
       </section>
       <section class="box replenishment-card floor-replenishment">
-        <h3>تزويد صالة البيع من المخزن</h3>
-        <p class="replenishment-help">الأصناف الناقصة على الصالة والمتوفر لها رصيد في المخزن.</p>
+        <h3 data-i18n="manager.floorReplenishment">تزويد صالة البيع من المخزن</h3>
+        <p class="replenishment-help" data-i18n="manager.floorHelp">الأصناف الناقصة على الصالة والمتوفر لها رصيد في المخزن.</p>
         <div class="table-scroll">
           <table class="replenishment-table">
-            <thead><tr><th>الصنف</th><th>رصيد الصالة</th><th>المطلوب بالصالة</th><th>المتاح بالمخزن</th><th>الكمية للتحويل</th><th>الإجراء</th></tr></thead>
+            <thead><tr><th data-i18n="table.product">الصنف</th><th data-i18n="table.floorBalance">رصيد الصالة</th><th data-i18n="table.floorNeeded">المطلوب بالصالة</th><th data-i18n="table.warehouseAvailable">المتاح بالمخزن</th><th data-i18n="table.transferQuantity">الكمية للتحويل</th><th data-i18n="table.action">الإجراء</th></tr></thead>
             <tbody id="floor-replenishment-body"></tbody>
           </table>
         </div>
@@ -1218,44 +1999,105 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="grid2">
       <div class="box" style="grid-column:1 / -1;">
-        <h3>رادار الصلاحية المتدرج (FEFO)</h3>
+        <h3 data-i18n="manager.expiry">رادار الصلاحية المتدرج (FEFO)</h3>
         <table>
-          <thead><tr><th>المستوى</th><th>الصنف</th><th>متبقي</th><th>الكمية (مخزن/صالة)</th></tr></thead>
+          <thead><tr><th data-i18n="table.level">المستوى</th><th data-i18n="table.product">الصنف</th><th data-i18n="table.remaining">متبقي</th><th data-i18n="table.stockZones">الكمية (مخزن/صالة)</th></tr></thead>
           <tbody id="exp-body"></tbody>
         </table>
       </div>
     </div>
 
     <div class="box" style="margin-top:16px;">
-      <h3>الأرصدة الحالية (المخزن الخلفي مقابل صالة العرض)</h3>
+      <h3 data-i18n="manager.inventory">الأرصدة الحالية (المخزن الخلفي مقابل صالة العرض)</h3>
       <table>
-        <thead><tr><th>الباركود</th><th>الصنف</th><th>سعر البيع</th><th>في المخزن (كراتين + وحدات)</th><th>في الصالة (وحدات)</th></tr></thead>
+        <thead><tr><th data-i18n="table.barcode">الباركود</th><th data-i18n="table.product">الصنف</th><th data-i18n="table.sellPrice">سعر البيع</th><th data-i18n="table.warehouseStock">في المخزن (كراتين + وحدات)</th><th data-i18n="table.floorStock">في الصالة (وحدات)</th></tr></thead>
         <tbody id="inv-body"></tbody>
       </table>
     </div>
     <div class="box" style="margin-top:16px;">
-      <h3>تقرير الأرباح حسب الصنف</h3>
+      <h3 data-i18n="manager.profits">تقرير الأرباح حسب الصنف</h3>
       <table>
-        <thead><tr><th>الصنف</th><th>الكمية المباعة</th><th>صافي الربح</th></tr></thead>
+        <thead><tr><th data-i18n="table.product">الصنف</th><th data-i18n="table.soldQuantity">الكمية المباعة</th><th data-i18n="table.netProfit">صافي الربح</th></tr></thead>
         <tbody id="profit-body"></tbody>
       </table>
     </div>
     <div class="box" style="margin-top:16px;">
-      <h3>حسابات العمال — رصيد شهر <span id="manager-payroll-period"></span></h3>
+      <h3><span data-i18n="manager.payroll">حسابات العمال — رصيد شهر</span> <span id="manager-payroll-period"></span></h3>
       <table>
-        <thead><tr><th>العامل</th><th>الراتب الشهري</th><th>المصروف هذا الشهر</th><th>المتبقي</th></tr></thead>
+        <thead><tr><th data-i18n="table.worker">العامل</th><th data-i18n="table.monthlySalary">الراتب الشهري</th><th data-i18n="table.paidThisMonth">المصروف هذا الشهر</th><th data-i18n="table.remaining">المتبقي</th></tr></thead>
         <tbody id="manager-workers-body"></tbody>
       </table>
-      <h3 style="margin-top:20px;">سجل المبالغ المصروفة للعمال</h3>
+      <h3 style="margin-top:20px;" data-i18n="manager.workerPayments">سجل المبالغ المصروفة للعمال</h3>
       <table>
-        <thead><tr><th>التاريخ</th><th>العامل</th><th>المبلغ</th><th>ملاحظة</th></tr></thead>
+        <thead><tr><th data-i18n="table.date">التاريخ</th><th data-i18n="table.worker">العامل</th><th data-i18n="worker.amount">المبلغ</th><th data-i18n="table.note">ملاحظة</th></tr></thead>
        <tbody id="manager-worker-payments-body"></tbody>
       </table>
-      <h3 style="margin-top:20px;">الفواتير الأخيرة</h3>
+      <h3 style="margin-top:20px;" data-i18n="manager.recentSales">الفواتير الأخيرة</h3>
       <table>
-        <thead><tr><th>التاريخ</th><th>رقم الفاتورة</th><th>الإجمالي</th><th>الدفع</th><th>الحالة</th><th>الإجراء</th></tr></thead>
+        <thead><tr><th data-i18n="table.date">التاريخ</th><th data-i18n="table.invoice">رقم الفاتورة</th><th data-i18n="pos.total">الإجمالي</th><th data-i18n="table.payment">الدفع</th><th data-i18n="table.status">الحالة</th><th data-i18n="table.action">الإجراء</th></tr></thead>
         <tbody id="recent-sales-body"></tbody>
       </table>
+    </div>
+    <div class="grid2" style="margin-top:16px;">
+      <div class="box">
+        <h3 data-i18n="users.title">إدارة المستخدمين</h3>
+        <label for="user-username" data-i18n="login.username">اسم المستخدم</label>
+        <input id="user-username" maxlength="40" autocomplete="off" />
+        <label for="user-pin" data-i18n="setup.adminPin">رمز الدخول (4 أحرف على الأقل)</label>
+        <input id="user-pin" type="password" autocomplete="new-password" />
+        <label for="user-role" data-i18n="users.role">الدور</label>
+        <select id="user-role"><option value="CASHIER">كاشير</option><option value="WORKER">عامل مخزن</option></select>
+        <button class="btn" type="button" onclick="createManagedUser()" data-i18n="users.add">إضافة المستخدم</button>
+        <div id="users-msg"></div>
+        <table><thead><tr><th data-i18n="users.username">المستخدم</th><th data-i18n="users.role">الدور</th><th data-i18n="users.state">الحالة</th><th data-i18n="table.action">إجراء</th></tr></thead><tbody id="users-body"></tbody></table>
+      </div>
+      <div class="box">
+        <h3 data-i18n="settings.title">إعدادات المتجر والإيصال</h3>
+        <label for="store-name" data-i18n="settings.store">اسم المتجر</label>
+        <input id="store-name" maxlength="120" />
+        <label for="settings-language" data-i18n="settings.language">لغة الواجهة</label>
+        <select id="settings-language" onchange="changeLanguageFromSettings()">
+          <option value="ar" data-i18n="language.ar">العربية</option><option value="en" data-i18n="language.en">English</option>
+        </select>
+        <label for="settings-currency" data-i18n="settings.currency">العملة</label>
+        <select id="settings-currency" onchange="toggleCustomCurrency('settings')">
+          <option value="EGP">EGP — ج.م</option><option value="USD">USD — $</option>
+          <option value="SAR">SAR — ر.س</option><option value="AED">AED — د.إ</option>
+          <option value="custom" data-i18n="currency.custom">رمز مخصص</option>
+        </select>
+        <input id="settings-custom-currency" maxlength="12" placeholder="مثال: €" hidden />
+        <label for="vat-percent" data-i18n="settings.vat">نسبة ضريبة القيمة المضافة (%)</label>
+        <input id="vat-percent" type="number" min="0" max="100" step="0.01" />
+        <label for="receipt-width" data-i18n="settings.receiptWidth">عرض الإيصال</label>
+        <select id="receipt-width"><option value="80mm">80mm</option><option value="58mm">58mm</option></select>
+        <button class="btn" type="button" onclick="saveStoreSettings()" data-i18n="common.save">حفظ الإعدادات</button>
+        <div id="settings-msg"></div>
+        <h4 data-i18n="license.title">حالة الترخيص</h4>
+        <p id="license-status" aria-live="polite"></p>
+        <p id="license-instance"></p>
+      </div>
+      <div class="box">
+        <h3 data-i18n="demo.title">البيانات التجريبية</h3>
+        <p data-i18n="demo.description">تُضاف المنتجات التجريبية فقط عند طلبك.</p>
+        <button class="btn" type="button" onclick="loadDemoData()" data-i18n="demo.load">تحميل بيانات تجريبية</button>
+        <div id="demo-msg"></div>
+      </div>
+      <div class="box">
+        <h3 data-i18n="csv.title">استيراد المنتجات من CSV</h3>
+        <p data-i18n="csv.columns">الأعمدة: barcode,name,buy_price,sell_price,base_unit,pack_unit,pack_size,min_floor_qty,min_wh_qty,is_perishable</p>
+        <input id="csv-file" type="file" accept=".csv,text/csv" />
+        <button class="btn" type="button" onclick="importCSV()" data-i18n="csv.import">استيراد CSV</button>
+        <button class="btn" type="button" onclick="downloadCSVTemplate()" data-i18n="csv.template">تنزيل قالب CSV</button>
+        <div id="csv-msg"></div>
+      </div>
+      <div class="box">
+        <h3 data-i18n="backup.title">نسخة احتياطية واستعادة</h3>
+        <button class="btn" type="button" onclick="downloadBackup()" data-i18n="backup.download">تنزيل نسخة احتياطية</button>
+        <label for="restore-file" data-i18n="backup.restoreLabel">استعادة من ملف SQLite .db</label>
+        <input id="restore-file" type="file" accept=".db,application/x-sqlite3" />
+        <button class="btn" type="button" onclick="restoreBackup()" data-i18n="backup.restore">استعادة النسخة</button>
+        <div id="backup-msg"></div>
+      </div>
     </div>
   </section>
 
@@ -1263,75 +2105,75 @@ HTML_PAGE = """<!DOCTYPE html>
   <section id="workers" class="panel">
     <div class="grid2">
       <div class="box">
-        <h3>إضافة عامل</h3>
-        <label for="worker-name">اسم العامل</label>
+        <h3 data-i18n="worker.add">إضافة عامل</h3>
+        <label for="worker-name" data-i18n="worker.name">اسم العامل</label>
         <input id="worker-name" maxlength="100" placeholder="مثال: أحمد" />
-        <label for="worker-salary">الراتب الشهري</label>
+        <label for="worker-salary" data-i18n="worker.salary">الراتب الشهري</label>
         <input id="worker-salary" type="number" min="0.01" step="0.01" placeholder="مثال: 4000" />
-        <button class="btn" onclick="addWorker()">تسجيل العامل</button>
+        <button class="btn" onclick="addWorker()" data-i18n="worker.register">تسجيل العامل</button>
         <div id="worker-add-msg"></div>
       </div>
       <div class="box">
-        <h3>صرف مبلغ للعامل</h3>
-        <label for="worker-payment-id">العامل</label>
+        <h3 data-i18n="worker.pay">صرف مبلغ للعامل</h3>
+        <label for="worker-payment-id" data-i18n="worker.select">العامل</label>
         <select id="worker-payment-id"></select>
-        <label for="worker-payment-amount">المبلغ</label>
+        <label for="worker-payment-amount" data-i18n="worker.amount">المبلغ</label>
         <input id="worker-payment-amount" type="number" min="0.01" step="0.01" placeholder="المبلغ المصروف" />
-        <label for="worker-payment-note">ملاحظة (اختياري)</label>
+        <label for="worker-payment-note" data-i18n="worker.optionalNote">ملاحظة (اختياري)</label>
         <input id="worker-payment-note" maxlength="200" placeholder="سبب أو تفاصيل الصرف" />
-        <button class="btn" onclick="recordWorkerPayment()">تسجيل الصرف</button>
+        <button class="btn" onclick="recordWorkerPayment()" data-i18n="worker.recordPayment">تسجيل الصرف</button>
         <div id="worker-payment-msg"></div>
       </div>
     </div>
     <div class="box" style="margin-top:16px;">
-      <p>يُحسب المتبقي من الراتب للشهر الحالي، ويُحفظ سجل الصرف السابق للمدير.</p>
+      <p data-i18n="worker.summary">يُحسب المتبقي من الراتب للشهر الحالي، ويُحفظ سجل الصرف السابق للمدير.</p>
     </div>
   </section>
 
   <!-- 5. Purchase Orders -->
   <section id="orders" class="panel">
     <div class="box">
-      <h3>إنشاء طلبية جديدة</h3>
-      <label for="po-item-type">نوع الصنف</label>
+      <h3 data-i18n="orders.create">إنشاء طلبية جديدة</h3>
+      <label for="po-item-type" data-i18n="orders.itemType">نوع الصنف</label>
       <select id="po-item-type" onchange="setPurchaseOrderType()">
-        <option value="existing">صنف موجود</option>
-        <option value="new">صنف جديد لأول مرة</option>
+        <option value="existing" data-i18n="orders.existing">صنف موجود</option>
+        <option value="new" data-i18n="orders.new">صنف جديد لأول مرة</option>
       </select>
       <div id="po-existing-fields">
-        <label for="po-product-search">ابحث عن الصنف بالاسم أو الباركود</label>
-        <input id="po-product-search" placeholder="اكتب اسم المنتج أو الباركود..." oninput="renderPurchaseProductMatches()" onkeydown="if(event.key==='Enter') selectPurchaseProductByQuery()" />
+        <label for="po-product-search" data-i18n="orders.search">ابحث عن الصنف بالاسم أو الباركود</label>
+        <input id="po-product-search" data-i18n-placeholder="orders.search" placeholder="اكتب اسم المنتج أو الباركود..." oninput="renderPurchaseProductMatches()" onkeydown="if(event.key==='Enter') selectPurchaseProductByQuery()" />
         <div id="po-product-results" class="product-results"></div>
         <div id="po-selected-product" class="alert ok" hidden></div>
       </div>
       <div id="po-new-fields" hidden>
-        <label for="po-item-name">اسم الصنف</label>
+        <label for="po-item-name" data-i18n="orders.itemName">اسم الصنف</label>
         <input id="po-item-name" maxlength="160" />
-        <label for="po-barcode">الباركود (اختياري)</label>
+        <label for="po-barcode" data-i18n="orders.optionalBarcode">الباركود (اختياري)</label>
         <input id="po-barcode" maxlength="100" />
-        <label for="po-cost-price">سعر التكلفة للوحدة</label>
+        <label for="po-cost-price" data-i18n="orders.cost">سعر التكلفة للوحدة</label>
         <input id="po-cost-price" type="number" min="0.01" step="0.01" />
-        <label for="po-sell-price">سعر البيع للوحدة</label>
+        <label for="po-sell-price" data-i18n="orders.sellPrice">سعر البيع للوحدة</label>
         <input id="po-sell-price" type="number" min="0.01" step="0.01" />
-        <label for="po-base-unit">وحدة الصنف</label>
+        <label for="po-base-unit" data-i18n="orders.baseUnit">وحدة الصنف</label>
         <input id="po-base-unit" value="قطعة" maxlength="40" />
-        <label for="po-pack-unit">وحدة العبوة</label>
+        <label for="po-pack-unit" data-i18n="orders.packUnit">وحدة العبوة</label>
         <input id="po-pack-unit" value="كرتونة" maxlength="40" />
-        <label for="po-units-per-pack">عدد الوحدات في الكرتونة</label>
+        <label for="po-units-per-pack" data-i18n="orders.unitsPerPack">عدد الوحدات في الكرتونة</label>
         <input id="po-units-per-pack" type="number" value="1" min="1" step="1" />
       </div>
-      <label for="po-packs">عدد الكراتين المطلوبة</label>
+      <label for="po-packs" data-i18n="orders.packCount">عدد الكراتين المطلوبة</label>
       <input id="po-packs" type="number" value="1" min="1" step="1" />
-      <label for="po-supplier">اسم المورد (اختياري)</label>
+      <label for="po-supplier" data-i18n="orders.supplier">اسم المورد (اختياري)</label>
       <input id="po-supplier" />
-      <label for="po-notes">ملاحظات (اختياري)</label>
+      <label for="po-notes" data-i18n="orders.notes">ملاحظات (اختياري)</label>
       <input id="po-notes" />
-      <button class="btn" onclick="createPurchaseOrder()">إنشاء الطلبية</button>
+      <button class="btn" onclick="createPurchaseOrder()" data-i18n="orders.submit">إنشاء الطلبية</button>
       <div id="po-msg"></div>
     </div>
     <div class="box" style="margin-top:16px;">
-      <h3>سجل الطلبيات</h3>
+      <h3 data-i18n="orders.history">سجل الطلبيات</h3>
       <table>
-        <thead><tr><th>الصنف</th><th>الباركود</th><th>الكراتين</th><th>المورد</th><th>ملاحظات</th><th>الحالة</th><th>وقت الطلب</th><th>وقت الاستلام</th></tr></thead>
+        <thead><tr><th data-i18n="table.product">الصنف</th><th data-i18n="table.barcode">الباركود</th><th data-i18n="orders.packCount">الكراتين</th><th data-i18n="table.supplier">المورد</th><th data-i18n="orders.notes">ملاحظات</th><th data-i18n="table.status">الحالة</th><th data-i18n="orders.createdAt">وقت الطلب</th><th data-i18n="orders.receivedAt">وقت الاستلام</th></tr></thead>
         <tbody id="purchase-orders-body"></tbody>
       </table>
     </div>
@@ -1339,8 +2181,203 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-const BOOTSTRAP_TOKEN = __LOCAL_SESSION_TOKEN__;
-let sessionToken = BOOTSTRAP_TOKEN || localStorage.getItem('supermarketSessionToken') || '';
+const TRANSLATIONS = {
+  ar: {
+    'app.title': 'نظام السوبر ماركت ثنائي النطاق',
+    'tab.pos': '1. شاشة الكاشير', 'tab.worker': '2. موبايل العامل (المخزن والصالة)',
+    'tab.manager': '3. لوحة المدير والصلاحية', 'tab.workers': '4. حساب العمال',
+    'tab.orders': '5. الطلبيات', 'theme.dark': '🌙 الوضع الليلي',
+    'theme.light': '☀️ الوضع النهاري', 'login.username': 'اسم المستخدم',
+    'login.pin': 'رمز الدخول', 'login.submit': 'دخول', 'login.logout': 'تسجيل الخروج',
+    'login.prompt': 'سجّل الدخول للمتابعة.', 'login.welcome': 'مرحباً',
+    'login.invalid': 'اسم المستخدم أو رمز الدخول غير صحيح', 'login.required': 'يرجى تسجيل الدخول.',
+    'language.ar': 'العربية', 'language.en': 'English',
+    'setup.title': 'إعداد المتجر لأول مرة', 'setup.step1': 'الخطوة 1 من 3: بيانات المتجر',
+    'setup.step2': 'الخطوة 2 من 3: اللغة والعملة والضريبة',
+    'setup.step3': 'الخطوة 3 من 3: حساب المدير',
+    'setup.adminPin': 'رمز الدخول (4 أحرف على الأقل)',
+    'setup.finish': 'إكمال الإعداد', 'common.back': 'السابق',
+    'common.next': 'التالي', 'common.save': 'حفظ الإعدادات',
+    'settings.title': 'إعدادات المتجر والإيصال', 'settings.store': 'اسم المتجر',
+    'settings.language': 'لغة الواجهة', 'settings.currency': 'العملة',
+    'settings.vat': 'نسبة ضريبة القيمة المضافة (%)', 'settings.receiptWidth': 'عرض الإيصال',
+    'currency.custom': 'رمز مخصص', 'users.title': 'إدارة المستخدمين',
+    'users.role': 'الدور', 'users.add': 'إضافة المستخدم',
+    'users.username': 'المستخدم', 'users.state': 'الحالة',
+    'license.title': 'حالة الترخيص', 'license.trial': 'فترة تجريبية',
+    'license.active': 'مرخّص', 'license.expired': 'منتهية الصلاحية',
+    'license.days': 'الأيام المتبقية', 'license.instance': 'معرّف التثبيت',
+    'demo.title': 'البيانات التجريبية',
+    'demo.description': 'تُضاف المنتجات التجريبية فقط عند طلبك.',
+    'demo.load': 'تحميل بيانات تجريبية', 'demo.loaded': 'تم تحميل المنتجات التجريبية',
+    'csv.title': 'استيراد المنتجات من CSV',
+    'csv.columns': 'الأعمدة: barcode,name,buy_price,sell_price,base_unit,pack_unit,pack_size,min_floor_qty,min_wh_qty,is_perishable',
+    'csv.import': 'استيراد CSV', 'csv.template': 'تنزيل قالب CSV',
+    'backup.title': 'نسخة احتياطية واستعادة', 'backup.download': 'تنزيل نسخة احتياطية',
+    'backup.restoreLabel': 'استعادة من ملف SQLite .db', 'backup.restore': 'استعادة النسخة',
+    'status.error': 'حدث خطأ', 'status.forbidden': 'ليست لديك صلاحية لتنفيذ هذا الإجراء',
+    'status.internal': 'حدث خطأ داخلي. يرجى المحاولة لاحقاً',
+    'status.saved': 'تم حفظ الإعدادات.',
+    'status.loggedOut': 'تم تسجيل الخروج.', 'status.setupDone': 'اكتمل إعداد المتجر.',
+    'pos.searchTitle': 'البحث عن صنف للبيع',
+    'pos.searchLabel': 'اسم الصنف أو الباركود',
+    'pos.searchPlaceholder': 'اكتب اسم الصنف أو امسح الباركود...',
+    'pos.quantity': 'الكمية', 'pos.add': 'إضافة للفاتورة',
+    'pos.receipt': 'الفاتورة الحالية', 'pos.product': 'الصنف',
+    'pos.price': 'السعر', 'pos.total': 'الإجمالي', 'pos.payment': 'طريقة الدفع',
+    'pos.cash': 'دفع فوري', 'pos.credit': 'آجل',
+    'pos.checkout': 'إتمام البيع وخصم من الصالة',
+    'pos.clear': 'مسح الفاتورة الحالية', 'pos.zReport': 'ملخص الوردية (Z)',
+    'receipt.invoice': 'فاتورة',
+    'stock.receiveTitle': 'أ) استلام طلبية جديدة للمخزن الخلفي',
+    'stock.transferTitle': 'ب) سحب وحدة أو كرتونة لصالة العرض',
+    'stock.barcode': 'الباركود', 'stock.packs': 'عدد الكراتين',
+    'stock.expiry': 'تاريخ انتهاء الصلاحية', 'stock.receive': 'تسجيل في المخزن الخلفي',
+    'stock.search': 'ابحث باسم المنتج أو امسح الباركود',
+    'stock.transfer': 'تحويل لصالة العرض', 'manager.expiry': 'رادار الصلاحية المتدرج (FEFO)',
+    'manager.inventory': 'الأرصدة الحالية (المخزن الخلفي مقابل صالة العرض)',
+    'manager.profits': 'تقرير الأرباح حسب الصنف',
+    'manager.recentSales': 'الفواتير الأخيرة',
+    'manager.invoiceCount': 'عدد الفواتير', 'manager.revenue': 'إجمالي المبيعات',
+    'manager.cash': 'مبيعات دفع فوري', 'manager.credit': 'مبيعات آجل',
+    'manager.netProfit': 'صافي الربح الفعلي',
+    'manager.supplierReorder': 'إعادة الطلب من المورد',
+    'manager.supplierHelp': 'الأصناف التي انخفض مخزونها الرئيسي عن حد إعادة الطلب.',
+    'manager.floorReplenishment': 'تزويد صالة البيع من المخزن',
+    'manager.floorHelp': 'الأصناف الناقصة على الصالة والمتوفر لها رصيد في المخزن.',
+    'manager.payroll': 'حسابات العمال — رصيد شهر',
+    'manager.workerPayments': 'سجل المبالغ المصروفة للعمال',
+    'table.product': 'الصنف', 'table.barcode': 'الباركود',
+    'table.currentStock': 'المخزون الحالي', 'table.minimum': 'الحد الأدنى',
+    'table.suggested': 'الكمية المقترحة', 'table.supplier': 'المورد المعروف',
+    'table.action': 'الإجراء', 'table.floorBalance': 'رصيد الصالة',
+    'table.floorNeeded': 'المطلوب بالصالة', 'table.warehouseAvailable': 'المتاح بالمخزن',
+    'table.transferQuantity': 'الكمية للتحويل', 'table.level': 'المستوى',
+    'table.remaining': 'متبقي', 'table.stockZones': 'الكمية (مخزن/صالة)',
+    'table.sellPrice': 'سعر البيع', 'table.warehouseStock': 'في المخزن (كراتين + وحدات)',
+    'table.floorStock': 'في الصالة (وحدات)', 'table.soldQuantity': 'الكمية المباعة',
+    'table.netProfit': 'صافي الربح', 'table.worker': 'العامل',
+    'table.monthlySalary': 'الراتب الشهري', 'table.paidThisMonth': 'المصروف هذا الشهر',
+    'table.date': 'التاريخ', 'table.invoice': 'رقم الفاتورة',
+    'table.payment': 'الدفع', 'table.status': 'الحالة', 'table.note': 'ملاحظة',
+    'worker.add': 'إضافة عامل', 'worker.name': 'اسم العامل',
+    'worker.salary': 'الراتب الشهري', 'worker.register': 'تسجيل العامل',
+    'worker.pay': 'صرف مبلغ للعامل', 'worker.select': 'العامل',
+    'worker.amount': 'المبلغ', 'worker.optionalNote': 'ملاحظة (اختياري)',
+    'worker.recordPayment': 'تسجيل الصرف',
+    'worker.summary': 'يُحسب المتبقي من الراتب للشهر الحالي، ويُحفظ سجل الصرف السابق للمدير.',
+    'orders.create': 'إنشاء طلبية جديدة', 'orders.history': 'سجل الطلبيات',
+    'orders.itemType': 'نوع الصنف', 'orders.existing': 'صنف موجود',
+    'orders.new': 'صنف جديد لأول مرة', 'orders.search': 'ابحث عن الصنف بالاسم أو الباركود',
+    'orders.itemName': 'اسم الصنف', 'orders.optionalBarcode': 'الباركود (اختياري)',
+    'orders.cost': 'سعر التكلفة للوحدة', 'orders.sellPrice': 'سعر البيع للوحدة',
+    'orders.baseUnit': 'وحدة الصنف', 'orders.packUnit': 'وحدة العبوة',
+    'orders.unitsPerPack': 'عدد الوحدات في الكرتونة',
+    'orders.packCount': 'عدد الكراتين المطلوبة', 'orders.supplier': 'اسم المورد (اختياري)',
+    'orders.notes': 'ملاحظات (اختياري)', 'orders.submit': 'إنشاء الطلبية',
+    'orders.createdAt': 'وقت الطلب', 'orders.receivedAt': 'وقت الاستلام'
+  },
+  en: {
+    'app.title': 'Dual-Zone Supermarket POS',
+    'tab.pos': '1. Cashier POS', 'tab.worker': '2. Worker (Warehouse & Floor)',
+    'tab.manager': '3. Manager Dashboard', 'tab.workers': '4. Worker Accounts',
+    'tab.orders': '5. Purchase Orders', 'theme.dark': '🌙 Dark mode',
+    'theme.light': '☀️ Light mode', 'login.username': 'Username',
+    'login.pin': 'PIN', 'login.submit': 'Log in', 'login.logout': 'Log out',
+    'login.prompt': 'Log in to continue.', 'login.welcome': 'Welcome',
+    'login.invalid': 'Invalid username or PIN', 'login.required': 'Please log in.',
+    'language.ar': 'Arabic', 'language.en': 'English',
+    'setup.title': 'First-time Store Setup', 'setup.step1': 'Step 1 of 3: Store details',
+    'setup.step2': 'Step 2 of 3: Language, currency and VAT',
+    'setup.step3': 'Step 3 of 3: Administrator account',
+    'setup.adminPin': 'PIN (at least 4 characters)',
+    'setup.finish': 'Finish setup', 'common.back': 'Back',
+    'common.next': 'Next', 'common.save': 'Save settings',
+    'settings.title': 'Store & Receipt Settings', 'settings.store': 'Store name',
+    'settings.language': 'Interface language', 'settings.currency': 'Currency',
+    'settings.vat': 'VAT (%)', 'settings.receiptWidth': 'Receipt width',
+    'currency.custom': 'Custom symbol', 'users.title': 'User Management',
+    'users.role': 'Role', 'users.add': 'Add user',
+    'users.username': 'User', 'users.state': 'Status',
+    'license.title': 'License Status', 'license.trial': 'Free trial',
+    'license.active': 'Licensed', 'license.expired': 'Expired',
+    'license.days': 'Days remaining', 'license.instance': 'Instance ID',
+    'demo.title': 'Demo Data',
+    'demo.description': 'Demo products are only added when you request it.',
+    'demo.load': 'Load Demo Data', 'demo.loaded': 'Demo products loaded',
+    'csv.title': 'Import Products from CSV',
+    'csv.columns': 'Columns: barcode,name,buy_price,sell_price,base_unit,pack_unit,pack_size,min_floor_qty,min_wh_qty,is_perishable',
+    'csv.import': 'Import CSV', 'csv.template': 'Download CSV Template',
+    'backup.title': 'Backup & Restore', 'backup.download': 'Download Backup',
+    'backup.restoreLabel': 'Restore from SQLite .db file', 'backup.restore': 'Restore Backup',
+    'status.error': 'An error occurred',
+    'status.forbidden': 'You are not allowed to perform this action',
+    'status.internal': 'A server error occurred. Please try again.',
+    'status.saved': 'Settings saved.',
+    'status.loggedOut': 'Logged out.', 'status.setupDone': 'Store setup is complete.',
+    'pos.searchTitle': 'Find a product to sell',
+    'pos.searchLabel': 'Product name or barcode',
+    'pos.searchPlaceholder': 'Enter a product name or scan a barcode...',
+    'pos.quantity': 'Quantity', 'pos.add': 'Add to receipt',
+    'pos.receipt': 'Current Receipt', 'pos.product': 'Product',
+    'pos.price': 'Price', 'pos.total': 'Total', 'pos.payment': 'Payment method',
+    'pos.cash': 'Cash', 'pos.credit': 'Credit',
+    'pos.checkout': 'Complete sale and deduct from floor',
+    'pos.clear': 'Clear current receipt', 'pos.zReport': 'Shift Summary (Z)',
+    'receipt.invoice': 'Invoice',
+    'stock.receiveTitle': 'A) Receive a delivery into the back warehouse',
+    'stock.transferTitle': 'B) Move units or packs to the sales floor',
+    'stock.barcode': 'Barcode', 'stock.packs': 'Number of packs',
+    'stock.expiry': 'Expiry date', 'stock.receive': 'Receive into warehouse',
+    'stock.search': 'Search by product name or scan barcode',
+    'stock.transfer': 'Transfer to sales floor', 'manager.expiry': 'FEFO Expiry Radar',
+    'manager.inventory': 'Current Stock (Warehouse vs Sales Floor)',
+    'manager.profits': 'Profit by Product',
+    'manager.recentSales': 'Recent Sales',
+    'manager.invoiceCount': 'Invoice Count', 'manager.revenue': 'Total Sales',
+    'manager.cash': 'Cash Sales', 'manager.credit': 'Credit Sales',
+    'manager.netProfit': 'Net Profit',
+    'manager.supplierReorder': 'Supplier Reorder',
+    'manager.supplierHelp': 'Products whose warehouse stock is below the reorder threshold.',
+    'manager.floorReplenishment': 'Replenish the Sales Floor',
+    'manager.floorHelp': 'Products low on the sales floor with warehouse stock available.',
+    'manager.payroll': 'Worker Payroll — Balance for',
+    'manager.workerPayments': 'Worker Payment History',
+    'table.product': 'Product', 'table.barcode': 'Barcode',
+    'table.currentStock': 'Current Stock', 'table.minimum': 'Minimum',
+    'table.suggested': 'Suggested Quantity', 'table.supplier': 'Known Supplier',
+    'table.action': 'Action', 'table.floorBalance': 'Floor Balance',
+    'table.floorNeeded': 'Floor Requirement', 'table.warehouseAvailable': 'Available in Warehouse',
+    'table.transferQuantity': 'Transfer Quantity', 'table.level': 'Level',
+    'table.remaining': 'Remaining', 'table.stockZones': 'Quantity (Warehouse/Floor)',
+    'table.sellPrice': 'Sell Price', 'table.warehouseStock': 'In Warehouse (Packs + Units)',
+    'table.floorStock': 'On Floor (Units)', 'table.soldQuantity': 'Quantity Sold',
+    'table.netProfit': 'Net Profit', 'table.worker': 'Worker',
+    'table.monthlySalary': 'Monthly Salary', 'table.paidThisMonth': 'Paid This Month',
+    'table.date': 'Date', 'table.invoice': 'Invoice Number',
+    'table.payment': 'Payment', 'table.status': 'Status', 'table.note': 'Note',
+    'worker.add': 'Add Worker', 'worker.name': 'Worker Name',
+    'worker.salary': 'Monthly Salary', 'worker.register': 'Register Worker',
+    'worker.pay': 'Pay Worker', 'worker.select': 'Worker',
+    'worker.amount': 'Amount', 'worker.optionalNote': 'Note (optional)',
+    'worker.recordPayment': 'Record Payment',
+    'worker.summary': 'The current month salary balance is calculated, and payment history is saved for the manager.',
+    'orders.create': 'Create Purchase Order', 'orders.history': 'Purchase Order History',
+    'orders.itemType': 'Product Type', 'orders.existing': 'Existing Product',
+    'orders.new': 'New Product', 'orders.search': 'Search by product name or barcode',
+    'orders.itemName': 'Product Name', 'orders.optionalBarcode': 'Barcode (optional)',
+    'orders.cost': 'Unit Cost', 'orders.sellPrice': 'Unit Sell Price',
+    'orders.baseUnit': 'Product Unit', 'orders.packUnit': 'Pack Unit',
+    'orders.unitsPerPack': 'Units per Pack',
+    'orders.packCount': 'Number of Packs Required', 'orders.supplier': 'Supplier (optional)',
+    'orders.notes': 'Notes (optional)', 'orders.submit': 'Create Purchase Order',
+    'orders.createdAt': 'Ordered At', 'orders.receivedAt': 'Received At'
+  }
+};
+let currentLanguage = localStorage.getItem('supermarketLanguage') || 'ar';
+let currencyCode = 'EGP';
+let sessionToken = localStorage.getItem('supermarketSessionToken') || '';
+let currentUser = null;
 let state = {
   products: [],
   purchase_orders: [],
@@ -1352,11 +2389,120 @@ let state = {
 let cart = [];
 let selectedPurchaseProduct = null;
 
+function tr(key) {
+  return (TRANSLATIONS[currentLanguage] && TRANSLATIONS[currentLanguage][key]) ||
+    TRANSLATIONS.ar[key] || key;
+}
+
+function applyLanguage(language) {
+  currentLanguage = language === 'en' ? 'en' : 'ar';
+  document.documentElement.lang = currentLanguage;
+  document.documentElement.dir = currentLanguage === 'ar' ? 'rtl' : 'ltr';
+  localStorage.setItem('supermarketLanguage', currentLanguage);
+  document.querySelectorAll('[data-i18n]').forEach(element => {
+    if (element.id === 'login-msg' && currentUser) return;
+    element.textContent = tr(element.dataset.i18n);
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(element => {
+    element.placeholder = tr(element.dataset.i18nPlaceholder);
+  });
+  const settingsLanguage = document.getElementById('settings-language');
+  const setupLanguage = document.getElementById('setup-language');
+  if (settingsLanguage) settingsLanguage.value = currentLanguage;
+  if (setupLanguage) setupLanguage.value = currentLanguage;
+  document.getElementById('language-toggle').textContent = currentLanguage === 'ar' ? 'EN' : 'AR';
+  setTheme(document.documentElement.dataset.theme || 'light');
+  if (typeof setupStep !== 'undefined') moveSetup(0);
+}
+
+async function toggleLanguage() {
+  applyLanguage(currentLanguage === 'ar' ? 'en' : 'ar');
+  if (currentUser && currentUser.role === 'ADMIN') {
+    try {
+      await api('/api/settings', 'POST', { language: currentLanguage });
+    } catch (error) {
+      document.getElementById('login-msg').textContent = error.message;
+    }
+  }
+}
+
+async function changeLanguageFromSettings() {
+  const language = document.getElementById('settings-language').value;
+  applyLanguage(language);
+  if (currentUser && currentUser.role === 'ADMIN') {
+    try {
+      await api('/api/settings', 'POST', { language });
+    } catch (error) {
+      showOrderMessage('settings-msg', error.message, false);
+    }
+  }
+}
+
+function currencyLabel() {
+  return ({ USD: '$', SAR: 'ر.س', AED: 'د.إ', EGP: 'ج.م' })[currencyCode] || currencyCode;
+}
+
+function setCurrencySelect(prefix, code) {
+  const known = ['USD', 'SAR', 'AED', 'EGP'].includes(code);
+  const select = document.getElementById(`${prefix}-currency`);
+  const custom = document.getElementById(`${prefix}-custom-currency`);
+  select.value = known ? code : 'custom';
+  custom.hidden = known;
+  if (!known) custom.value = code;
+}
+
+function toggleCustomCurrency(prefix) {
+  const select = document.getElementById(`${prefix}-currency`);
+  document.getElementById(`${prefix}-custom-currency`).hidden = select.value !== 'custom';
+}
+
+function selectedCurrency(prefix) {
+  const selected = document.getElementById(`${prefix}-currency`).value;
+  return selected === 'custom'
+    ? document.getElementById(`${prefix}-custom-currency`).value.trim()
+    : selected;
+}
+
+let setupStep = 1;
+function moveSetup(direction) {
+  setupStep = Math.max(1, Math.min(3, setupStep + direction));
+  document.querySelectorAll('.setup-step').forEach(element => {
+    element.hidden = Number(element.dataset.setupStep) !== setupStep;
+  });
+  document.getElementById('setup-step-label').textContent = tr(`setup.step${setupStep}`);
+  document.getElementById('setup-back').hidden = setupStep === 1;
+  document.getElementById('setup-next').hidden = setupStep === 3;
+  document.getElementById('setup-finish').hidden = setupStep !== 3;
+  document.getElementById('setup-message').textContent = '';
+}
+
+async function finishSetup() {
+  try {
+    const result = await api('/api/setup/complete', 'POST', {
+      store_name: document.getElementById('setup-store-name').value,
+      language: document.getElementById('setup-language').value,
+      currency_code: selectedCurrency('setup'),
+      vat_percent: Number(document.getElementById('setup-vat').value),
+      username: document.getElementById('setup-username').value,
+      pin: document.getElementById('setup-pin').value
+    });
+    document.getElementById('setup-wizard').hidden = true;
+    document.getElementById('setup-pin').value = '';
+    currentUser.username = result.username;
+    currencyCode = result.settings.currency_code;
+    applyLanguage(result.settings.language);
+    document.getElementById('login-msg').textContent = tr('status.setupDone');
+    await loadDashboard();
+  } catch (error) {
+    document.getElementById('setup-message').textContent = error.message;
+  }
+}
+
 function setTheme(theme) {
   const isDark = theme === 'dark';
   document.documentElement.dataset.theme = isDark ? 'dark' : 'light';
   localStorage.setItem('supermarketTheme', isDark ? 'dark' : 'light');
-  document.getElementById('theme-toggle').textContent = isDark ? '☀️ الوضع النهاري' : '🌙 الوضع الليلي';
+  document.getElementById('theme-toggle').textContent = tr(isDark ? 'theme.light' : 'theme.dark');
 }
 
 function toggleTheme() {
@@ -1364,11 +2510,15 @@ function toggleTheme() {
 }
 
 function showTab(id, btn) {
+  const panel = document.getElementById(id);
+  if (!panel || panel.hidden) return;
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-  document.getElementById(id).classList.add('active');
-  btn.classList.add('active');
-  loadDashboard();
+  panel.classList.add('active');
+  (btn || document.querySelector(`.tab-btn[onclick*="'${id}'"]`))?.classList.add('active');
+  loadDashboard().catch(error => {
+    document.getElementById('login-msg').textContent = error.message;
+  });
 }
 
 async function api(url, method='GET', body=null) {
@@ -1376,25 +2526,86 @@ async function api(url, method='GET', body=null) {
   if (sessionToken) opts.headers['X-Session-Token'] = sessionToken;
   if (body) opts.body = JSON.stringify(body);
   const res = await fetch(url, opts);
-  const data = await res.json();
-  if (res.status === 401) document.getElementById('pairing-box').hidden = false;
-  if (!res.ok) throw new Error(data.error || 'حدث خطأ');
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) {
+    sessionToken = '';
+    currentUser = null;
+    localStorage.removeItem('supermarketSessionToken');
+    applyRole();
+  }
+  if (!res.ok) {
+    const message = res.status === 401
+      ? (url === '/api/login' ? tr('login.invalid') : tr('login.required'))
+      : res.status === 403 ? tr('status.forbidden')
+        : res.status >= 500 ? tr('status.internal')
+          : data.error || tr('status.error');
+    throw new Error(message);
+  }
   return data;
 }
 
-function saveSessionToken() {
-  const enteredToken = document.getElementById('pairing-token').value.trim();
-  if (!enteredToken) {
-    document.getElementById('pairing-msg').textContent = 'أدخل رمز الربط أولاً.';
-    return;
+async function login() {
+  const message = document.getElementById('login-msg');
+  try {
+    const result = await api('/api/login', 'POST', {
+      username: document.getElementById('login-username').value,
+      pin: document.getElementById('login-pin').value
+    });
+    sessionToken = result.token;
+    currentUser = result.user;
+    localStorage.setItem('supermarketSessionToken', sessionToken);
+    document.getElementById('login-pin').value = '';
+    message.textContent = `${tr('login.welcome')} ${currentUser.username} (${roleName(currentUser.role)})`;
+    applyRole();
+    await loadDashboard();
+  } catch (error) {
+    message.textContent = error.message;
   }
-  sessionToken = enteredToken;
-  localStorage.setItem('supermarketSessionToken', enteredToken);
-  document.getElementById('pairing-token').value = '';
-  document.getElementById('pairing-msg').textContent = 'تم حفظ الرمز على هذا الجهاز.';
-  loadDashboard().catch(error => {
-    document.getElementById('pairing-msg').textContent = error.message;
+}
+
+async function logout() {
+  try {
+    await api('/api/logout', 'POST', {});
+  } catch (error) {
+    document.getElementById('login-msg').textContent = error.message;
+  }
+  sessionToken = '';
+  currentUser = null;
+  localStorage.removeItem('supermarketSessionToken');
+  applyRole();
+  document.getElementById('login-msg').textContent = tr('status.loggedOut');
+}
+
+function roleName(role) {
+  return currentLanguage === 'en'
+    ? ({ ADMIN: 'Administrator', CASHIER: 'Cashier', WORKER: 'Worker' })[role] || ''
+    : ({ ADMIN: 'مدير', CASHIER: 'كاشير', WORKER: 'عامل' })[role] || '';
+}
+
+function applyRole() {
+  const loggedIn = Boolean(currentUser);
+  document.getElementById('login-box').classList.toggle('logged-in', loggedIn);
+  document.getElementById('login-username').hidden = loggedIn;
+  document.getElementById('login-pin').hidden = loggedIn;
+  document.getElementById('login-button').hidden = loggedIn;
+  document.getElementById('logout-button').hidden = !loggedIn;
+  document.querySelectorAll('.tab-btn[data-roles]').forEach(button => {
+    button.hidden = !loggedIn || !button.dataset.roles.split(',').includes(currentUser.role);
   });
+  document.querySelectorAll('.panel').forEach(panel => {
+    const allowed = panel.id === 'receipt' ? true :
+      (panel.id === 'pos' ? ['ADMIN', 'CASHIER'] : panel.id === 'worker' ? ['ADMIN', 'WORKER'] : ['ADMIN'])
+        .includes(currentUser && currentUser.role);
+    panel.hidden = !loggedIn || !allowed;
+    panel.classList.remove('active');
+  });
+  document.getElementById('receipt').hidden = true;
+  if (loggedIn) {
+    const firstTab = currentUser.role === 'WORKER' ? 'worker' : 'pos';
+    document.getElementById(firstTab).classList.add('active');
+    const firstButton = document.querySelector(`.tab-btn[onclick*="'${firstTab}'"]`);
+    if (firstButton) firstButton.classList.add('active');
+  }
 }
 
 function escapeHtml(value) {
@@ -1406,13 +2617,57 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+async function initializeSession() {
+  applyLanguage(currentLanguage);
+  applyRole();
+  if (!sessionToken) return;
+  try {
+    currentUser = await api('/api/session');
+    document.getElementById('login-msg').textContent =
+      `${tr('login.welcome')} ${currentUser.username} (${roleName(currentUser.role)})`;
+    applyRole();
+    await loadDashboard();
+  } catch (error) {
+    document.getElementById('login-msg').textContent = tr('login.required');
+  }
+}
+
 async function loadDashboard() {
-  state = await api('/api/dashboard');
+  if (!currentUser) return;
+  const settings = await api('/api/settings');
+  currencyCode = settings.currency_code || 'EGP';
+  applyLanguage(settings.language || currentLanguage);
+  document.getElementById('settings-language').value = settings.language || currentLanguage;
+  setCurrencySelect('settings', currencyCode);
+  document.getElementById('setup-store-name').value = settings.store_name || '';
+  document.getElementById('setup-language').value = settings.language || 'ar';
+  document.getElementById('setup-vat').value = settings.vat_percent || '0';
+  setCurrencySelect('setup', currencyCode);
+  document.getElementById('setup-username').value = currentUser.username;
+  moveSetup(0);
+  if (currentUser.role === 'ADMIN') {
+    state = await api('/api/dashboard');
+    document.getElementById('store-name').value = settings.store_name;
+    document.getElementById('vat-percent').value = settings.vat_percent;
+    document.getElementById('receipt-width').value = settings.receipt_width;
+    renderUsers(await api('/api/users'));
+    loadLicenseStatus();
+    document.getElementById('setup-wizard').hidden = settings.setup_completed === '1';
+  } else {
+    state.products = await api('/api/products');
+    if (currentUser.role === 'CASHIER') {
+      state.purchase_orders = [];
+      state.workers = [];
+      state.worker_payments = [];
+    }
+  }
+  renderProductMatches();
+  if (currentUser.role !== 'ADMIN') return;
   document.getElementById('kpi-cnt').textContent = state.sales.count;
-  document.getElementById('kpi-rev').textContent = state.sales.revenue + ' ج';
-  document.getElementById('kpi-cash').textContent = state.sales.cash_revenue + ' ج';
-  document.getElementById('kpi-credit').textContent = state.sales.credit_revenue + ' ج';
-  document.getElementById('kpi-prf').textContent = state.sales.profit + ' ج';
+  document.getElementById('kpi-rev').textContent = formatMoney(state.sales.revenue);
+  document.getElementById('kpi-cash').textContent = formatMoney(state.sales.cash_revenue);
+  document.getElementById('kpi-credit').textContent = formatMoney(state.sales.credit_revenue);
+  document.getElementById('kpi-prf').textContent = formatMoney(state.sales.profit);
 
   const expRows = [];
   state.expiry_alerts.red.forEach(e => expRows.push(`<tr><td class="badge-red">أحمر (حظر بيع)</td><td>${escapeHtml(e.product_name)}</td><td>${escapeHtml(e.days_left)} يوم</td><td>${escapeHtml(formatWarehouseStock(e, e.wh_qty))} / ${escapeHtml(e.floor_qty)} ${escapeHtml(e.base_unit)}</td></tr>`));
@@ -1421,18 +2676,271 @@ async function loadDashboard() {
   document.getElementById('exp-body').innerHTML = expRows.join('') || '<tr><td colspan="4">لا توجد تنبيهات حالياً</td></tr>';
 
   document.getElementById('inv-body').innerHTML = state.products.map(p =>
-    `<tr><td>${escapeHtml(p.barcode)}</td><td>${escapeHtml(p.name)}</td><td>${escapeHtml(p.sell_price)} ج</td><td>${escapeHtml(formatWarehouseStock(p))}</td><td>${escapeHtml(p.floor_total)} ${escapeHtml(p.base_unit)}</td></tr>`
+    `<tr><td>${escapeHtml(p.barcode)}</td><td>${escapeHtml(p.name)}</td><td>${escapeHtml(formatMoney(p.sell_price))}</td><td>${escapeHtml(formatWarehouseStock(p))}</td><td>${escapeHtml(p.floor_total)} ${escapeHtml(p.base_unit)}</td></tr>`
   ).join('');
   renderTextTable('profit-body', state.top_products.map(product => [
     product.name,
     product.sold_qty,
-    `${formatMoney(product.net_profit)} ج`
+    formatMoney(product.net_profit)
   ]), 'لا توجد مبيعات مسجلة', 3);
   renderStockReplenishment();
   renderWorkerAccounts();
   renderPurchaseOrders();
   renderPendingPurchaseOrders();
   renderRecentSales();
+}
+
+function renderUsers(users) {
+  const body = document.getElementById('users-body');
+  body.replaceChildren();
+  users.forEach(user => {
+    const row = document.createElement('tr');
+    addTextCell(row, user.username);
+    addTextCell(row, roleName(user.role));
+    addTextCell(row, user.is_active ? 'نشط' : 'موقوف');
+    const cell = document.createElement('td');
+    if (user.is_active && user.role !== 'ADMIN') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn replenishment-action';
+      button.textContent = 'إيقاف';
+      button.addEventListener('click', () => deactivateManagedUser(user.id));
+      cell.appendChild(button);
+    }
+    row.appendChild(cell);
+    body.appendChild(row);
+  });
+}
+
+async function createManagedUser() {
+  try {
+    await api('/api/users', 'POST', {
+      username: document.getElementById('user-username').value,
+      pin: document.getElementById('user-pin').value,
+      role: document.getElementById('user-role').value
+    });
+    document.getElementById('user-username').value = '';
+    document.getElementById('user-pin').value = '';
+    showOrderMessage('users-msg', 'تم إنشاء الحساب', true);
+    renderUsers(await api('/api/users'));
+  } catch (error) {
+    showOrderMessage('users-msg', error.message, false);
+  }
+}
+
+async function deactivateManagedUser(userId) {
+  try {
+    const result = await api(`/api/users/${encodeURIComponent(userId)}/deactivate`, 'POST', {});
+    showOrderMessage('users-msg', result.message, true);
+    renderUsers(await api('/api/users'));
+  } catch (error) {
+    showOrderMessage('users-msg', error.message, false);
+  }
+}
+
+async function saveStoreSettings() {
+  try {
+    const result = await api('/api/settings', 'POST', {
+      store_name: document.getElementById('store-name').value,
+      vat_percent: Number(document.getElementById('vat-percent').value),
+      receipt_width: document.getElementById('receipt-width').value,
+      language: document.getElementById('settings-language').value,
+      currency_code: selectedCurrency('settings')
+    });
+    currencyCode = result.currency_code;
+    applyLanguage(result.language);
+    showOrderMessage('settings-msg', `${tr('status.saved')} VAT: ${result.vat_percent}%`, true);
+  } catch (error) {
+    showOrderMessage('settings-msg', error.message, false);
+  }
+}
+
+async function loadDemoData() {
+  try {
+    const result = await api('/api/demo/load', 'POST', {});
+    showOrderMessage('demo-msg', `${tr('demo.loaded')}: ${result.inserted}`, true);
+    await loadDashboard();
+  } catch (error) {
+    showOrderMessage('demo-msg', error.message, false);
+  }
+}
+
+async function loadLicenseStatus() {
+  try {
+    const license = await api('/api/license/status');
+    const statusText = license.status === 'LICENSED' ? tr('license.active') :
+      license.status === 'TRIAL' ? `${tr('license.trial')} — ${license.trial_days_remaining} ${tr('license.days')}` :
+      tr('license.expired');
+    document.getElementById('license-status').textContent = statusText;
+    document.getElementById('license-instance').textContent =
+      `${tr('license.instance')}: ${license.instance_id}`;
+  } catch (error) {
+    document.getElementById('license-status').textContent = error.message;
+  }
+}
+
+function downloadCSVTemplate() {
+  const content = '\\ufeffbarcode,name,buy_price,sell_price,base_unit,pack_unit,pack_size,min_floor_qty,min_wh_qty,is_perishable\\r\\n';
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([content], { type: 'text/csv;charset=utf-8' }));
+  link.download = 'products-template.csv';
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+async function importCSV() {
+  const file = document.getElementById('csv-file').files[0];
+  if (!file) {
+    showOrderMessage('csv-msg', 'اختر ملف CSV أولاً', false);
+    return;
+  }
+  try {
+    const response = await fetch('/api/products/import-csv', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'X-Session-Token': sessionToken
+      },
+      body: file
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'تعذر استيراد الملف');
+    showOrderMessage(
+      'csv-msg',
+      `تمت إضافة ${result.inserted} وتحديث/تجاوز ${result.updated_or_skipped}. أخطاء: ${result.errors.length}`,
+      true
+    );
+    if (result.errors.length) {
+      const details = document.createElement('pre');
+      details.textContent = JSON.stringify(result.errors, null, 2);
+      document.getElementById('csv-msg').appendChild(details);
+    }
+    await loadDashboard();
+  } catch (error) {
+    showOrderMessage('csv-msg', error.message, false);
+  }
+}
+
+async function downloadBackup() {
+  try {
+    const response = await fetch('/api/backup/download', {
+      headers: { 'X-Session-Token': sessionToken }
+    });
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({}));
+      throw new Error(error.error || 'تعذر تنزيل النسخة');
+    }
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = 'supermarket-backup.db';
+    link.click();
+    URL.revokeObjectURL(link.href);
+    showOrderMessage('backup-msg', 'بدأ تنزيل النسخة الاحتياطية', true);
+  } catch (error) {
+    showOrderMessage('backup-msg', error.message, false);
+  }
+}
+
+async function restoreBackup() {
+  const file = document.getElementById('restore-file').files[0];
+  if (!file) {
+    showOrderMessage('backup-msg', 'اختر ملف .db أولاً', false);
+    return;
+  }
+  try {
+    const response = await fetch('/api/backup/restore', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Session-Token': sessionToken,
+        'X-File-Name': encodeURIComponent(file.name)
+      },
+      body: file
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.error || 'تعذرت استعادة النسخة');
+    showOrderMessage('backup-msg', result.message, true);
+    await logout();
+  } catch (error) {
+    showOrderMessage('backup-msg', error.message, false);
+  }
+}
+
+async function loadZReport() {
+  try {
+    const report = await api('/api/z-report');
+    const box = document.getElementById('z-report');
+    const lines = [
+      `تاريخ الوردية: ${report.date}`,
+      `${currentLanguage === 'en' ? 'Cash sales' : 'المبيعات النقدية'}: ${formatMoney(report.cash_sales)}`,
+      `${currentLanguage === 'en' ? 'Credit sales' : 'المبيعات الآجلة'}: ${formatMoney(report.credit_sales)}`,
+      `${currentLanguage === 'en' ? 'VAT collected' : 'الضريبة المحصلة'}: ${formatMoney(report.vat_collected)}`,
+      `${currentLanguage === 'en' ? 'Voided invoices' : 'الفواتير الملغاة'}: ${report.voided_invoices_count} (${formatMoney(report.voided_invoices_total)})`,
+      `${currentLanguage === 'en' ? 'Net drawer cash' : 'صافي النقدية في الدرج'}: ${formatMoney(report.net_drawer_cash)}`
+    ];
+    box.replaceChildren();
+    lines.forEach(line => {
+      const paragraph = document.createElement('p');
+      paragraph.textContent = line;
+      box.appendChild(paragraph);
+    });
+  } catch (error) {
+    showOrderMessage('z-report', error.message, false);
+  }
+}
+
+function showReceipt(receipt) {
+  const section = document.getElementById('receipt');
+  section.replaceChildren();
+  const paper = document.createElement('div');
+  paper.className = 'receipt';
+  section.style.setProperty('--receipt-width', receipt.store.receipt_width);
+  const heading = document.createElement('h2');
+  heading.textContent = receipt.store.store_name;
+  paper.appendChild(heading);
+  const dateLine = document.createElement('p');
+  dateLine.textContent = receipt.created_at.replace('T', ' ');
+  paper.appendChild(dateLine);
+  const invoice = document.createElement('p');
+  invoice.textContent = `${tr('receipt.invoice')} ${receipt.sale_id}`;
+  paper.appendChild(invoice);
+  const table = document.createElement('table');
+  const head = document.createElement('thead');
+  const headerRow = document.createElement('tr');
+  [
+    tr('pos.product'), tr('pos.quantity'), tr('pos.price'), tr('pos.total')
+  ].forEach(value => addTextCell(headerRow, value));
+  head.appendChild(headerRow);
+  table.appendChild(head);
+  const body = document.createElement('tbody');
+  receipt.items.forEach(item => {
+    const row = document.createElement('tr');
+    addTextCell(row, item.name);
+    addTextCell(row, item.qty);
+    addTextCell(row, formatMoney(item.unit_price));
+    addTextCell(row, formatMoney(item.line_total));
+    body.appendChild(row);
+  });
+  table.appendChild(body);
+  paper.appendChild(table);
+  [
+    `${currentLanguage === 'en' ? 'Subtotal' : 'المجموع قبل الضريبة'}: ${formatMoney(receipt.subtotal)}`,
+    `${currentLanguage === 'en' ? 'VAT' : 'ضريبة القيمة المضافة'}: ${formatMoney(receipt.vat_amount)}`,
+    `${currentLanguage === 'en' ? 'Total' : 'الإجمالي'}: ${formatMoney(receipt.total_amount)}`,
+    `${currentLanguage === 'en' ? 'Payment' : 'الدفع'}: ${receipt.payment_type === 'credit' ? (currentLanguage === 'en' ? 'Credit' : 'آجل') : (currentLanguage === 'en' ? 'Cash' : 'نقدي')}`
+  ].forEach(line => {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = line;
+    paper.appendChild(paragraph);
+  });
+  section.appendChild(paper);
+  section.hidden = false;
+  section.style.display = 'block';
+  window.print();
+  window.setTimeout(() => {
+    section.hidden = true;
+    section.style.display = '';
+  }, 1000);
 }
 
 function renderWorkerAccounts() {
@@ -1451,20 +2959,21 @@ function renderWorkerAccounts() {
   });
   renderTextTable('manager-workers-body', state.workers.map(worker => [
     worker.name,
-    `${formatMoney(worker.monthly_salary)} ج`,
-    `${formatMoney(worker.paid_this_month)} ج`,
-    `${formatMoney(worker.remaining_salary)} ج`
+    formatMoney(worker.monthly_salary),
+    formatMoney(worker.paid_this_month),
+    formatMoney(worker.remaining_salary)
   ]), 'لا يوجد عمال مسجلون', 4);
   renderTextTable('manager-worker-payments-body', state.worker_payments.map(payment => [
     payment.created_at.replace('T', ' '),
     payment.worker_name,
-    `${formatMoney(payment.amount)} ج`,
+    formatMoney(payment.amount),
     payment.note || '—'
   ]), 'لا توجد مبالغ مصروفة مسجلة', 4);
 }
 
 function formatMoney(value) {
-  return Number(value).toLocaleString('en-US', { maximumFractionDigits: 2 });
+  const locale = currentLanguage === 'ar' ? 'ar-EG' : 'en-US';
+  return `${Number(value).toLocaleString(locale, { maximumFractionDigits: 2 })} ${currencyLabel()}`;
 }
 
 function renderTextTable(bodyId, rows, emptyMessage, colSpan) {
@@ -1715,7 +3224,7 @@ function renderProductMatches() {
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'product-match';
-      button.textContent = `${product.name} (${product.barcode}) — ${product.sell_price} ج`;
+      button.textContent = `${product.name} (${product.barcode}) — ${formatMoney(product.sell_price)}`;
       button.addEventListener('click', () => addToCart(product));
       results.appendChild(button);
     });
@@ -1949,7 +3458,24 @@ function addToCart(product = null) {
   if (ex) ex.qty += qty;
   else cart.push({ barcode: prod.barcode, name: prod.name, qty, price: prod.sell_price });
   document.getElementById('pos-search').value = '';
+  document.getElementById('pos-qty').value = '1';
   document.getElementById('product-results').replaceChildren();
+  renderCart();
+}
+
+function updateCartQty(barcode, newQty) {
+  const item = cart.find(cartItem => cartItem.barcode === barcode);
+  if (!item) return;
+
+  const quantity = Number(newQty);
+  if (!Number.isSafeInteger(quantity) || quantity <= 0) {
+    showOrderMessage('pos-msg', 'الكمية يجب أن تكون عدداً صحيحاً أكبر من صفر', false);
+    renderCart();
+    return;
+  }
+
+  item.qty = quantity;
+  document.getElementById('pos-msg').replaceChildren();
   renderCart();
 }
 
@@ -1962,7 +3488,34 @@ function renderCart() {
     tot += subtotal;
     const row = document.createElement('tr');
     addTextCell(row, item.name);
-    addTextCell(row, item.qty);
+    const quantityCell = document.createElement('td');
+    const decreaseButton = document.createElement('button');
+    decreaseButton.type = 'button';
+    decreaseButton.textContent = '-';
+    decreaseButton.setAttribute('aria-label', `تقليل كمية ${item.name}`);
+    decreaseButton.addEventListener('click', () => {
+      if (item.qty === 1) removeFromCart(item.barcode);
+      else updateCartQty(item.barcode, item.qty - 1);
+    });
+    const quantityInput = document.createElement('input');
+    quantityInput.type = 'number';
+    quantityInput.min = '1';
+    quantityInput.step = '1';
+    quantityInput.value = String(item.qty);
+    quantityInput.setAttribute('aria-label', `كمية ${item.name}`);
+    quantityInput.addEventListener('change', () => updateCartQty(item.barcode, quantityInput.value));
+    const increaseButton = document.createElement('button');
+    increaseButton.type = 'button';
+    increaseButton.textContent = '+';
+    increaseButton.setAttribute('aria-label', `زيادة كمية ${item.name}`);
+    increaseButton.addEventListener('click', () => updateCartQty(item.barcode, item.qty + 1));
+    const quantityControls = document.createElement('div');
+    quantityControls.className = 'cart-qty';
+    quantityControls.appendChild(decreaseButton);
+    quantityControls.appendChild(quantityInput);
+    quantityControls.appendChild(increaseButton);
+    quantityCell.appendChild(quantityControls);
+    row.appendChild(quantityCell);
     addTextCell(row, item.price);
     addTextCell(row, subtotal);
     const actionCell = document.createElement('td');
@@ -1976,7 +3529,7 @@ function renderCart() {
     row.appendChild(actionCell);
     body.appendChild(row);
   });
-  document.getElementById('cart-total').textContent = tot.toFixed(2);
+  document.getElementById('cart-total').textContent = formatMoney(tot);
 }
 
 function removeFromCart(barcode) {
@@ -1997,18 +3550,15 @@ async function checkout() {
       payment_type: document.getElementById('payment-type').value
     });
     cart = []; renderCart();
+    showReceipt(r);
     msg.replaceChildren();
     const success = document.createElement('div');
     success.className = 'alert ok';
-    success.textContent = `تم البيع بنجاح — الإجمالي ${r.total_amount} ج (الربح: ${r.profit} ج)`;
+    success.textContent = `${currentLanguage === 'en' ? 'Sale completed — total' : 'تم البيع بنجاح — الإجمالي'} ${formatMoney(r.total_amount)}`;
     msg.appendChild(success);
-    (r.warnings || []).forEach(warning => {
-      const warningElement = document.createElement('div');
-      warningElement.className = 'alert err';
-      warningElement.textContent = warning;
-      msg.appendChild(warningElement);
-    });
-    loadDashboard();
+    loadDashboard().catch(error =>
+      showOrderMessage('pos-msg', `تم البيع لكن تعذر تحديث القوائم: ${error.message}`, false)
+    );
   } catch (error) {
     showOrderMessage('pos-msg', error.message, false);
   }
@@ -2023,7 +3573,7 @@ function renderRecentSales() {
     const status = sale.status === 'VOIDED' ? 'ملغاة' : 'مكتملة';
     addTextCell(row, sale.created_at.replace('T', ' '));
     addTextCell(row, sale.id);
-    addTextCell(row, `${formatMoney(sale.total_amount)} ج`);
+    addTextCell(row, formatMoney(sale.total_amount));
     addTextCell(row, sale.payment_type === 'credit' ? 'آجل' : 'فوري');
     addTextCell(row, status);
     const action = document.createElement('td');
@@ -2168,11 +3718,9 @@ function normalizeProductSearch(value) {
   return value.trim().toLocaleLowerCase().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه');
 }
 
+applyLanguage(currentLanguage);
 setTheme(localStorage.getItem('supermarketTheme') || 'light');
-loadDashboard().catch(error => {
-  document.getElementById('pairing-msg').textContent = error.message;
-});
-document.getElementById('pairing-box').hidden = Boolean(sessionToken);
+initializeSession();
 </script>
 </body>
 </html>
@@ -2191,47 +3739,252 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, code: int, payload: dict) -> None:
         self._send(code, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
+    def _read_body(self) -> bytes | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError as exc:
+            raise ValueError("طول الطلب غير صالح") from exc
+        if length < 0:
+            raise ValueError("طول الطلب غير صالح")
+        if length > MAX_REQUEST_BYTES:
+            self._json(413, {"error": "حجم الطلب يتجاوز الحد المسموح (2 ميغابايت)"})
+            return None
+        return self.rfile.read(length)
+
+    def _check_request_size(self) -> bool:
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self._json(400, {"error": "ترميز جسم الطلب غير مدعوم"})
+            return False
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._json(400, {"error": "طول الطلب غير صالح"})
+            return False
+        if length < 0:
+            self._json(400, {"error": "طول الطلب غير صالح"})
+            return False
+        if length > MAX_REQUEST_BYTES:
+            self.close_connection = True
+            previous_timeout = self.connection.gettimeout()
+            deadline = time.monotonic() + 1.0
+            remaining = min(length, MAX_REQUEST_BYTES + 1)
+            try:
+                while remaining:
+                    timeout = deadline - time.monotonic()
+                    if timeout <= 0:
+                        break
+                    self.connection.settimeout(timeout)
+                    chunk = self.rfile.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except OSError:
+                pass
+            finally:
+                self.connection.settimeout(previous_timeout)
+            self._json(413, {"error": "حجم الطلب يتجاوز الحد المسموح (2 ميغابايت)"})
+            return False
+        return True
+
+    def _authorize(self, roles: set[str] | None = None) -> dict | None:
+        session = get_session(self.headers.get("X-Session-Token", ""))
+        if not session:
+            self._json(401, {"error": "يلزم تسجيل الدخول"})
+            return None
+        if roles is not None and session["role"] not in roles:
+            self._json(403, {"error": "ليست لديك صلاحية لتنفيذ هذا الإجراء"})
+            return None
+        return session
+
+    def _request_json(self) -> dict | None:
+        raw = self._read_body()
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw.decode("utf-8") if raw else "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("صيغة JSON غير صحيحة") from exc
+        if not isinstance(data, dict):
+            raise ValueError("يجب إرسال كائن JSON")
+        return data
+
+    def _handle_error(self, exc: Exception) -> None:
+        if isinstance(exc, ConflictError):
+            self._json(409, {"error": str(exc)})
+        elif isinstance(exc, ValueError):
+            self._json(400, {"error": str(exc)})
+        elif isinstance(exc, sqlite3.IntegrityError):
+            self._json(400, {"error": "البيانات مكررة أو تخالف قيود النظام"})
+        elif isinstance(exc, (KeyError, TypeError, IndexError)):
+            self._json(400, {"error": "البيانات المطلوبة غير مكتملة أو غير صحيحة"})
+        else:
+            logger.exception("Unhandled API request error")
+            self._json(500, {"error": "حدث خطأ داخلي. يرجى المحاولة لاحقاً"})
+
+    def _send_backup(self, snapshot_path: str) -> None:
+        try:
+            file_size = os.path.getsize(snapshot_path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Disposition", 'attachment; filename="supermarket-backup.db"')
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            with open(snapshot_path, "rb") as backup:
+                while True:
+                    chunk = backup.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        finally:
+            try:
+                os.unlink(snapshot_path)
+            except OSError:
+                logger.exception("Failed to remove temporary backup snapshot")
+
     def do_GET(self) -> None:
         path = urllib.parse.urlparse(self.path).path
         if path == "/":
-            try:
-                is_local_client = ipaddress.ip_address(self.client_address[0]).is_loopback
-            except ValueError:
-                is_local_client = False
-            bootstrap_token = SESSION_TOKEN if is_local_client else ""
-            html = HTML_PAGE.replace("__LOCAL_SESSION_TOKEN__", json.dumps(bootstrap_token))
-            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
-        elif path == "/api/dashboard":
-            supplied_token = self.headers.get("X-Session-Token", "")
-            if not SESSION_TOKEN or not hmac.compare_digest(supplied_token, SESSION_TOKEN):
-                self._json(401, {"error": "رمز الربط مطلوب أو غير صحيح"})
-                return
-            self._json(200, get_dashboard_data())
-        else:
-            self._json(404, {"error": "Not found"})
+            self._send(200, HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if not path.startswith("/api/"):
+            self._json(404, {"error": "المسار غير موجود"})
+            return
+        role_rules = {
+            "/api/dashboard": {"ADMIN"},
+            "/api/products": {"ADMIN", "CASHIER", "WORKER"},
+            "/api/settings": {"ADMIN", "CASHIER", "WORKER"},
+            "/api/users": {"ADMIN"},
+            "/api/z-report": {"ADMIN", "CASHIER"},
+            "/api/backup/download": {"ADMIN"},
+            "/api/license/status": {"ADMIN"},
+        }
+        receipt_match = re.fullmatch(r"/api/sales/([^/]+)/receipt", path)
+        roles = role_rules.get(path)
+        if receipt_match:
+            roles = {"ADMIN", "CASHIER"}
+        session = self._authorize(roles)
+        if not session:
+            return
+        try:
+            if path == "/api/session":
+                self._json(200, {
+                    "user_id": session["user_id"],
+                    "username": session["username"],
+                    "role": session["role"],
+                })
+            elif path == "/api/dashboard":
+                self._json(200, get_dashboard_data())
+            elif path == "/api/products":
+                products = get_product_lookup()
+                if session["role"] == "CASHIER":
+                    products = [
+                        {
+                            key: product[key]
+                            for key in (
+                                "id", "barcode", "name", "sell_price", "base_unit",
+                                "pack_unit", "units_per_pack",
+                            )
+                        }
+                        for product in products
+                    ]
+                self._json(200, products)
+            elif path == "/api/settings":
+                self._json(200, get_store_settings())
+            elif path == "/api/users":
+                self._json(200, list_users())
+            elif path == "/api/z-report":
+                user_id = session["user_id"] if session["role"] == "CASHIER" else None
+                self._json(200, get_z_report(user_id))
+            elif path == "/api/backup/download":
+                self._send_backup(create_backup_snapshot())
+            elif path == "/api/license/status":
+                self._json(200, LicenseManager().get_status())
+            elif receipt_match:
+                user_id = session["user_id"] if session["role"] == "CASHIER" else None
+                self._json(200, get_sale_receipt(urllib.parse.unquote(receipt_match.group(1)), user_id))
+            else:
+                self._json(404, {"error": "المسار غير موجود"})
+        except Exception as exc:
+            self._handle_error(exc)
 
     def do_POST(self) -> None:
         path = urllib.parse.urlparse(self.path).path
-        mutating_paths = {
-            "/api/receive",
-            "/api/transfer",
-            "/api/sale",
-            "/api/purchase-orders",
-            "/api/purchase-orders/receive",
-            "/api/workers",
-            "/api/worker-payments",
-        }
-        is_void_path = re.fullmatch(r"/api/sales/[^/]+/void", path) is not None
-        if path in mutating_paths or is_void_path:
-            supplied_token = self.headers.get("X-Session-Token", "")
-            if not SESSION_TOKEN or not hmac.compare_digest(supplied_token, SESSION_TOKEN):
-                self._json(401, {"error": "رمز الربط مطلوب أو غير صحيح"})
-                return
+        if not self._check_request_size():
+            return
+        if path == "/api/login":
+            try:
+                data = self._request_json()
+                if data is None:
+                    return
+                user = authenticate_user(data.get("username", ""), data.get("pin", ""))
+                if not user:
+                    self._json(401, {"error": "اسم المستخدم أو رمز الدخول غير صحيح"})
+                    return
+                token = user.pop("token")
+                self._json(200, {
+                    "token": token,
+                    "user": {
+                        "user_id": user["user_id"],
+                        "username": user["username"],
+                        "role": user["role"],
+                    },
+                })
+            except Exception as exc:
+                self._handle_error(exc)
+            return
 
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
+        if path == "/api/logout":
+            session = self._authorize()
+            if not session:
+                return
+            try:
+                revoke_session(self.headers.get("X-Session-Token", ""))
+                self._json(200, {"message": "تم تسجيل الخروج"})
+            except Exception as exc:
+                self._handle_error(exc)
+            return
+
+        is_void_path = re.fullmatch(r"/api/sales/[^/]+/void", path) is not None
+        is_deactivate_path = re.fullmatch(r"/api/users/[^/]+/deactivate", path) is not None
+        role_rules = {
+            "/api/receive": {"ADMIN", "WORKER"},
+            "/api/transfer": {"ADMIN", "WORKER"},
+            "/api/sale": {"ADMIN", "CASHIER"},
+            "/api/purchase-orders": {"ADMIN"},
+            "/api/purchase-orders/receive": {"ADMIN"},
+            "/api/workers": {"ADMIN"},
+            "/api/worker-payments": {"ADMIN"},
+            "/api/settings": {"ADMIN"},
+            "/api/users": {"ADMIN"},
+            "/api/products/import-csv": {"ADMIN"},
+            "/api/backup/restore": {"ADMIN"},
+            "/api/demo/load": {"ADMIN"},
+            "/api/setup/complete": {"ADMIN"},
+        }
+        roles = {"ADMIN"} if is_void_path or is_deactivate_path else role_rules.get(path)
+        session = self._authorize(roles)
+        if not session:
+            return
         try:
-            data = json.loads(raw)
+            if path == "/api/products/import-csv":
+                contents = self._read_body()
+                if contents is None:
+                    return
+                self._json(200, import_products_csv(contents))
+                return
+            if path == "/api/backup/restore":
+                contents = self._read_body()
+                if contents is None:
+                    return
+                filename = urllib.parse.unquote(self.headers.get("X-File-Name", ""))
+                restore_database(contents, filename)
+                self._json(200, {"message": "تمت الاستعادة. أُنشئت نسخة أمان قبل الاستعادة."})
+                return
+            data = self._request_json()
+            if data is None:
+                return
             if path == "/api/receive":
                 res = receive_to_warehouse(data["barcode"], data["packs"], data.get("expiry_date"))
                 self._json(200, res)
@@ -2245,7 +3998,13 @@ class Handler(BaseHTTPRequestHandler):
                 res = transfer_to_floor(data["barcode"], quantity, unit_type)
                 self._json(200, res)
             elif path == "/api/sale":
-                res = process_sale(data.get("items", []), data.get("payment_type", "cash"))
+                res = process_sale(
+                    data.get("items", []),
+                    data.get("payment_type", "cash"),
+                    session["user_id"],
+                )
+                if session["role"] == "CASHIER":
+                    res.pop("profit", None)
                 self._json(200, res)
             elif is_void_path:
                 sale_id = urllib.parse.unquote(path.split("/")[3])
@@ -2283,10 +4042,39 @@ class Handler(BaseHTTPRequestHandler):
                     data.get("note", ""),
                 )
                 self._json(200, res)
+            elif path == "/api/settings":
+                self._json(200, update_store_settings(
+                    data.get("store_name"),
+                    data.get("vat_percent"),
+                    data.get("receipt_width"),
+                    data.get("language"),
+                    data.get("currency_code"),
+                ))
+            elif path == "/api/setup/complete":
+                self._json(200, complete_setup(
+                    session["user_id"],
+                    data.get("store_name"),
+                    data.get("language"),
+                    data.get("currency_code"),
+                    data.get("vat_percent"),
+                    data.get("username"),
+                    data.get("pin"),
+                ))
+            elif path == "/api/demo/load":
+                self._json(200, load_demo_data())
+            elif path == "/api/users":
+                self._json(201, create_managed_user(
+                    data.get("username", ""),
+                    data.get("pin", ""),
+                    data.get("role", ""),
+                ))
+            elif is_deactivate_path:
+                user_id = urllib.parse.unquote(path.split("/")[3])
+                self._json(200, deactivate_user(user_id))
             else:
-                self._json(404, {"error": "Not found"})
+                self._json(404, {"error": "المسار غير موجود"})
         except Exception as exc:
-            self._json(400, {"error": str(exc)})
+            self._handle_error(exc)
 
 
 def get_local_ip() -> str:
@@ -2301,14 +4089,17 @@ def get_local_ip() -> str:
 
 
 if __name__ == "__main__":
-    SESSION_TOKEN = secrets.token_urlsafe(32)
     init_db()
 
     local_ip = get_local_ip()
     print("==========================================")
-    print(f"Cashier and manager: http://127.0.0.1:{PORT}")
+    print(f"Supermarket: http://127.0.0.1:{PORT}")
     print(f"Worker mobile (same Wi-Fi): http://{local_ip}:{PORT}")
-    print(f"Pairing token: {SESSION_TOKEN}", flush=True)
+    print("Login username: admin")
+    print("Set SUPERMARKET_ADMIN_PIN before first run, or use the first-run PIN printed above.", flush=True)
     print("==========================================")
-    webbrowser.open(f"http://127.0.0.1:{PORT}")
+    if os.environ.get("SUPERMARKET_OPEN_BROWSER", "1").strip().lower() not in {
+        "0", "false", "no",
+    }:
+        webbrowser.open(f"http://127.0.0.1:{PORT}")
     ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever() 
