@@ -22,9 +22,11 @@ import os
 import re
 import secrets
 import socket
+import ssl
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Generator
 import urllib.error
@@ -58,10 +60,82 @@ def resolve_database_path() -> str:
 
 
 DB_PATH = resolve_database_path()
-PORT = 8000
+PORT = int(os.environ.get("SUPERMARKET_PORT", "8000"))
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
+LOGIN_RATE_LIMIT = 5
+LOGIN_RATE_WINDOW_SECONDS = 60
 PIN_ITERATIONS = 260_000
 logger = logging.getLogger(__name__)
+_LOGIN_FAILURES: dict[tuple[str, str], list[float]] = {}
+_LOGIN_FAILURES_LOCK = threading.Lock()
+
+
+def _login_rate_key(client_ip: str, username: object) -> tuple[str, str]:
+    return client_ip[:64], str(username or "").strip().casefold()[:128]
+
+
+def is_login_rate_limited(client_ip: str, username: object) -> bool:
+    key = _login_rate_key(client_ip, username)
+    now = time.monotonic()
+    with _LOGIN_FAILURES_LOCK:
+        recent = [
+            attempt
+            for attempt in _LOGIN_FAILURES.get(key, [])
+            if now - attempt < LOGIN_RATE_WINDOW_SECONDS
+        ]
+        if recent:
+            _LOGIN_FAILURES[key] = recent
+        else:
+            _LOGIN_FAILURES.pop(key, None)
+        return len(recent) >= LOGIN_RATE_LIMIT
+
+
+def record_login_failure(client_ip: str, username: object) -> None:
+    key = _login_rate_key(client_ip, username)
+    now = time.monotonic()
+    with _LOGIN_FAILURES_LOCK:
+        attempts = [
+            attempt
+            for attempt in _LOGIN_FAILURES.get(key, [])
+            if now - attempt < LOGIN_RATE_WINDOW_SECONDS
+        ]
+        if len(_LOGIN_FAILURES) >= 10_000 and key not in _LOGIN_FAILURES:
+            for stale_key, stale_attempts in list(_LOGIN_FAILURES.items()):
+                if not stale_attempts or now - stale_attempts[-1] >= LOGIN_RATE_WINDOW_SECONDS:
+                    _LOGIN_FAILURES.pop(stale_key, None)
+                if len(_LOGIN_FAILURES) < 10_000:
+                    break
+            if len(_LOGIN_FAILURES) >= 10_000:
+                _LOGIN_FAILURES.pop(next(iter(_LOGIN_FAILURES)))
+        attempts.append(now)
+        _LOGIN_FAILURES[key] = attempts
+
+
+def clear_login_failures(client_ip: str, username: object) -> None:
+    with _LOGIN_FAILURES_LOCK:
+        _LOGIN_FAILURES.pop(_login_rate_key(client_ip, username), None)
+
+
+def create_tls_context() -> ssl.SSLContext | None:
+    cert_path = os.environ.get("SUPERMARKET_TLS_CERT", "").strip()
+    key_path = os.environ.get("SUPERMARKET_TLS_KEY", "").strip()
+    if bool(cert_path) != bool(key_path):
+        raise ValueError(
+            "Set both SUPERMARKET_TLS_CERT and SUPERMARKET_TLS_KEY, or leave both unset."
+        )
+    if not cert_path:
+        return None
+    if not os.path.isfile(cert_path) or not os.path.isfile(key_path):
+        raise ValueError("The configured TLS certificate or key file does not exist.")
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(certfile=cert_path, keyfile=key_path)
+    except (OSError, ssl.SSLError):
+        raise ValueError(
+            "Could not load the TLS certificate/key. Check the files and private key."
+        ) from None
+    return context
 
 
 class ConflictError(Exception):
@@ -4162,11 +4236,25 @@ initializeSession();
 
 
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self) -> None:
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; base-uri 'self'; form-action 'self'; "
+            "frame-ancestors 'none'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
+            "font-src 'self' data:; connect-src 'self'; object-src 'none'; "
+            "frame-src 'none'",
+        )
+        super().end_headers()
+
     def _send(self, code: int, body: bytes, content_type: str) -> None:
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
@@ -4295,7 +4383,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(file_size))
             self.send_header("Content-Disposition", 'attachment; filename="supermarket-backup.db"')
-            self.send_header("Cache-Control", "no-store")
             self.end_headers()
             with open(snapshot_path, "rb") as backup:
                 while True:
@@ -4385,10 +4472,22 @@ class Handler(BaseHTTPRequestHandler):
                 data = self._request_json()
                 if data is None:
                     return
-                user = authenticate_user(data.get("username", ""), data.get("pin", ""))
+                username = data.get("username", "")
+                client_ip = self.client_address[0]
+                if is_login_rate_limited(client_ip, username):
+                    self._json(429, {
+                        "error": (
+                            "محاولات دخول كثيرة. حاول بعد دقيقة. / "
+                            "Too many login attempts. Try again in one minute."
+                        )
+                    })
+                    return
+                user = authenticate_user(username, data.get("pin", ""))
                 if not user:
+                    record_login_failure(client_ip, username)
                     self._json(401, {"error": "اسم المستخدم أو رمز الدخول غير صحيح"})
                     return
+                clear_login_failures(client_ip, username)
                 token = user.pop("token")
                 self._json(200, {
                     "token": token,
@@ -4577,6 +4676,19 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_error(exc)
 
 
+def create_server(host: str, port: int) -> tuple[ThreadingHTTPServer, bool]:
+    tls_context = create_tls_context()
+    server = ThreadingHTTPServer((host, port), Handler)
+    if tls_context is None:
+        return server, False
+    try:
+        server.socket = tls_context.wrap_socket(server.socket, server_side=True)
+    except (OSError, ssl.SSLError):
+        server.server_close()
+        raise ValueError("Could not initialize the HTTPS server.") from None
+    return server, True
+
+
 def get_local_ip() -> str:
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -4589,17 +4701,24 @@ def get_local_ip() -> str:
 
 
 if __name__ == "__main__":
+    try:
+        server, tls_enabled = create_server("0.0.0.0", PORT)
+    except ValueError as exc:
+        print(f"TLS configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
+
     init_db()
 
+    scheme = "https" if tls_enabled else "http"
     local_ip = get_local_ip()
     print("==========================================")
-    print(f"Supermarket: http://127.0.0.1:{PORT}")
-    print(f"Worker mobile (same Wi-Fi): http://{local_ip}:{PORT}")
+    print(f"Supermarket: {scheme}://127.0.0.1:{PORT}")
+    print(f"Worker mobile (same Wi-Fi): {scheme}://{local_ip}:{PORT}")
     print("Login username: admin")
     print("Set SUPERMARKET_ADMIN_PIN before first run, or use the first-run PIN printed above.", flush=True)
     print("==========================================")
     if os.environ.get("SUPERMARKET_OPEN_BROWSER", "1").strip().lower() not in {
         "0", "false", "no",
     }:
-        webbrowser.open(f"http://127.0.0.1:{PORT}")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever() 
+        webbrowser.open(f"{scheme}://127.0.0.1:{PORT}")
+    server.serve_forever()

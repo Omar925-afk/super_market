@@ -1,4 +1,9 @@
-supermarket.db
-*.db-wal
-*.db-shm
+.env
+*.pem
+*.key
+*.db*
+backups/
+dist/
+build/
+*.exe
 __pycache__/

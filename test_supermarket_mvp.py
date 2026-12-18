@@ -1,8 +1,12 @@
 import json
 import os
+import socket
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -54,6 +58,81 @@ class SupermarketMVPTests(unittest.TestCase):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         return server, thread, f"http://127.0.0.1:{server.server_port}"
+
+    def test_application_starts_on_configured_port_and_accepts_fresh_admin_login(self):
+        with socket.socket() as port_socket:
+            port_socket.bind(("127.0.0.1", 0))
+            port = port_socket.getsockname()[1]
+        data_dir = os.path.join(self.temp_dir.name, "startup-db")
+        os.makedirs(data_dir)
+        env = os.environ.copy()
+        env.update({
+            "SUPERMARKET_DATA_DIR": data_dir,
+            "SUPERMARKET_PORT": str(port),
+            "SUPERMARKET_ADMIN_PIN": "",
+            "SUPERMARKET_OPEN_BROWSER": "0",
+            "SUPERMARKET_TLS_CERT": "",
+            "SUPERMARKET_TLS_KEY": "",
+        })
+        app_path = os.path.join(os.path.dirname(app.__file__), "supermarket_mvp.py")
+        process = subprocess.Popen(
+            [sys.executable, app_path],
+            cwd=os.path.dirname(app_path),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        startup_error = None
+        page_status = None
+        login = None
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    startup_error = f"Application exited with code {process.returncode}"
+                    break
+                try:
+                    with urllib.request.urlopen(base_url + "/", timeout=0.5) as response:
+                        page_status = response.status
+                        response.read()
+                    break
+                except (OSError, urllib.error.URLError):
+                    time.sleep(0.1)
+            if page_status is None and startup_error is None:
+                startup_error = "Application did not become ready before timeout"
+            if startup_error is None:
+                request = urllib.request.Request(
+                    base_url + "/api/login",
+                    data=json.dumps(
+                        {"username": "admin", "pin": "admin"}
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=3) as response:
+                    self.assertEqual(response.status, 200)
+                    login = json.load(response)
+        except Exception as exc:
+            startup_error = repr(exc)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate(timeout=5)
+
+        self.assertIsNone(
+            startup_error,
+            f"{startup_error}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}",
+        )
+        self.assertEqual(page_status, 200)
+        self.assertIsNotNone(login)
+        self.assertTrue(login["user"]["must_change_pin"])
+        self.assertNotIn("Traceback", stdout + stderr)
 
     def request(self, base_url, path, method="GET", token=None, data=None, raw=None, headers=None):
         request_headers = dict(headers or {})
@@ -471,6 +550,91 @@ class SupermarketMVPTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=3)
+
+    def test_security_headers_are_present_on_success_and_error_responses(self):
+        server, thread, base_url = self.start_server()
+        try:
+            with urllib.request.urlopen(base_url + "/", timeout=3) as response:
+                headers = response.headers
+                self.assertEqual(response.status, 200)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(headers["X-Frame-Options"], "DENY")
+                self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+                csp = headers["Content-Security-Policy"]
+                self.assertIn("script-src 'self' 'unsafe-inline'", csp)
+                self.assertIn("frame-src 'none'", csp)
+                self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(base_url + "/not-found", timeout=3)
+            self.assertEqual(error.exception.code, 404)
+            self.assertEqual(error.exception.headers["X-Content-Type-Options"], "nosniff")
+            self.assertEqual(error.exception.headers["X-Frame-Options"], "DENY")
+            self.assertEqual(error.exception.headers["Referrer-Policy"], "no-referrer")
+            self.assertEqual(error.exception.headers["Cache-Control"], "no-store")
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_login_rate_limit_returns_bilingual_429(self):
+        server, thread, base_url = self.start_server()
+        username = "rate-limit-test-account"
+        try:
+            for attempt in range(app.LOGIN_RATE_LIMIT):
+                with self.subTest(attempt=attempt), self.assertRaises(
+                    urllib.error.HTTPError
+                ) as error:
+                    self.request(
+                        base_url,
+                        "/api/login",
+                        "POST",
+                        data={"username": username, "pin": "wrong-pin"},
+                    )
+                self.assertEqual(error.exception.code, 401)
+                error.exception.close()
+
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                self.request(
+                    base_url,
+                    "/api/login",
+                    "POST",
+                    data={"username": username, "pin": "wrong-pin"},
+                )
+            body = error.exception.read().decode("utf-8")
+            self.assertEqual(error.exception.code, 429)
+            self.assertIn("محاولات دخول كثيرة", body)
+            self.assertIn("Too many login attempts", body)
+            self.assertNotIn("Traceback", body)
+            error.exception.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_tls_configuration_requires_certificate_and_key_together(self):
+        with patch.dict(
+            os.environ,
+            {"SUPERMARKET_TLS_CERT": "", "SUPERMARKET_TLS_KEY": ""},
+        ):
+            self.assertIsNone(app.create_tls_context())
+        with patch.dict(
+            os.environ,
+            {"SUPERMARKET_TLS_CERT": "missing-cert.pem", "SUPERMARKET_TLS_KEY": ""},
+        ):
+            with self.assertRaisesRegex(ValueError, "both SUPERMARKET_TLS_CERT"):
+                app.create_tls_context()
+        with patch.dict(
+            os.environ,
+            {
+                "SUPERMARKET_TLS_CERT": "missing-cert.pem",
+                "SUPERMARKET_TLS_KEY": "missing-key.pem",
+            },
+        ):
+            with self.assertRaisesRegex(ValueError, "file does not exist"):
+                app.create_tls_context()
 
     def test_expiry_input_is_validated_and_bad_legacy_dates_do_not_break_dashboard(self):
         with self.assertRaisesRegex(ValueError, "تاريخ الصلاحية"):
@@ -971,7 +1135,11 @@ class SupermarketMVPTests(unittest.TestCase):
     def test_internal_exception_is_logged_but_not_exposed_in_api_response(self):
         server, thread, base_url = self.start_server()
         try:
-            with patch.object(app, "get_dashboard_data", side_effect=RuntimeError("private database detail")):
+            with patch.object(
+                app,
+                "get_dashboard_data",
+                side_effect=sqlite3.OperationalError("private database detail"),
+            ):
                 with self.assertRaises(urllib.error.HTTPError) as error:
                     self.request(base_url, "/api/dashboard", token=self.admin_token)
             body = error.exception.read().decode("utf-8")
