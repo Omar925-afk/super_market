@@ -1677,6 +1677,40 @@ class SupermarketMVPTests(unittest.TestCase):
             server.server_close()
             thread.join(timeout=3)
 
+    def test_cashier_split_screen_invoice_layout_and_translation_parity(self):
+        html = app.HTML_PAGE
+        for marker in (
+            'class="pos-split"',
+            'class="box pos-invoice-box"',
+            'class="box pos-controls-box"',
+            'class="pos-invoice-table"',
+            'data-i18n="pos.colIndex"',
+            'data-i18n="pos.colName"',
+            'data-i18n="pos.colCode"',
+            'data-i18n="pos.colQty"',
+            'data-i18n="pos.colUnitPrice"',
+            'data-i18n="pos.colLineTotal"',
+            'data-i18n="pos.colRemove"',
+            'id="cart-summary-count"',
+            'id="cart-subtotal"',
+            'id="cart-vat"',
+            'id="cart-total"',
+            'id="pos-search"',
+            'id="pos-qty"',
+            'id="payment-type"',
+            'id="pos-msg"',
+        ):
+            self.assertIn(marker, html)
+
+        script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+        ar_block = script.split("ar: {", 1)[1].split("\n  },\n  en: {", 1)[0]
+        en_block = script.split("\n  en: {", 1)[1].split("\n  }\n};", 1)[0]
+        key_pattern = app.re.compile(r"'([^']+)':")
+        ar_keys = set(key_pattern.findall(ar_block))
+        en_keys = set(key_pattern.findall(en_block))
+        self.assertGreater(len(ar_keys), 50)
+        self.assertEqual(ar_keys, en_keys)
+
 
 if __name__ == "__main__":
     unittest.main()

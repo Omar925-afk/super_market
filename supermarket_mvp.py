@@ -2126,7 +2126,7 @@ HTML_PAGE = """<!DOCTYPE html>
     html[data-theme="dark"] { --bg:#0f172a; --card:#1e293b; --txt:#f8fafc; --mut:#94a3b8; --brd:#334155; --input:#0f172a; --th:#334155; --red:#fca5a5; --org:#fdba74; --yel:#fde68a; --ok-bg:#064e3b; --ok-txt:#d1fae5; --ok-brd:#10b981; --err-bg:#7f1d1d; --err-brd:#f87171; }
     * { box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; }
     body { margin:0; background:var(--bg); color:var(--txt); padding:16px; }
-    .wrap { max-width:1050px; margin:0 auto; }
+    .wrap { max-width:1240px; margin:0 auto; }
     header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-bottom:16px; }
     h1 { font-size:22px; margin:0; color:var(--p); }
     .tabs { display:flex; gap:8px; flex-wrap:wrap; }
@@ -2135,13 +2135,28 @@ HTML_PAGE = """<!DOCTYPE html>
     .panel { display:none; background:var(--card); border:1px solid var(--brd); border-radius:10px; padding:18px; }
     .panel.active { display:block; }
     .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:16px; }
+    .pos-split { display:grid; grid-template-columns:minmax(0, 1.45fr) minmax(300px, 1fr); gap:16px; align-items:start; }
+    .pos-invoice-box, .pos-controls-box { min-width:0; }
+    .pos-invoice-header { display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+    .pos-invoice-header h3 { margin:0; }
+    .pos-item-badge { font-size:13px; font-weight:700; color:var(--mut); background:var(--th); padding:4px 10px; border-radius:999px; border:1px solid var(--brd); }
+    .pos-invoice-table { min-width:620px; }
+    .pos-invoice-table th { white-space:nowrap; }
+    .pos-code { font-family:ui-monospace, SFMono-Regular, Consolas, monospace; font-size:13px; color:var(--mut); }
+    .pos-empty-row td { text-align:center; color:var(--mut); padding:22px 12px; }
+    .pos-summary { margin-top:14px; border:1px solid var(--brd); border-radius:8px; padding:12px; background:var(--th); display:grid; gap:6px; }
+    .pos-summary-row { display:flex; justify-content:space-between; align-items:center; gap:12px; font-size:14px; color:var(--txt); }
+    .pos-summary-total { border-top:1px solid var(--brd); padding-top:8px; margin-top:2px; font-size:18px; font-weight:800; color:var(--p); }
+    .pos-actions-row { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:12px; }
+    .pos-actions-row .btn { margin-top:0; }
+    .pos-remove-btn { width:auto !important; margin:0 !important; padding:6px 10px !important; font-size:13px !important; background:#b91c1c !important; color:#fff !important; white-space:nowrap; }
     .box { border:1px solid var(--brd); border-radius:8px; padding:14px; background:var(--card); }
     label { display:block; font-size:13px; font-weight:700; margin:8px 0 4px; color:var(--mut); }
     input, select { width:100%; padding:10px; border:1px solid var(--brd); border-radius:6px; font-size:15px; background:var(--input); color:var(--txt); }
     button.btn { margin-top:12px; width:100%; padding:11px; border:none; border-radius:6px; background:var(--p); color:#fff; font-size:15px; font-weight:700; cursor:pointer; }
     button.btn:hover { opacity:0.92; }
     table { width:100%; border-collapse:collapse; margin-top:10px; font-size:14px; }
-    th, td { padding:9px; border-bottom:1px solid var(--brd); text-align:right; }
+    th, td { padding:9px; border-bottom:1px solid var(--brd); text-align:start; }
     th { background:var(--th); color:var(--txt); }
     .kpi-row { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin-bottom:16px; }
     .kpi { border:1px solid var(--brd); border-radius:8px; padding:12px; background:var(--card); }
@@ -2155,7 +2170,7 @@ HTML_PAGE = """<!DOCTYPE html>
     .badge-pending { color:var(--yel); font-weight:700; }
     .badge-received { color:var(--ok-txt); font-weight:700; }
     .product-results { display:grid; gap:6px; margin-top:8px; }
-    .product-match { padding:9px; border:1px solid var(--brd); border-radius:6px; background:var(--card); text-align:right; cursor:pointer; }
+    .product-match { padding:9px; border:1px solid var(--brd); border-radius:6px; background:var(--card); color:var(--txt); text-align:start; cursor:pointer; }
     .product-match:hover { background:var(--th); }
     .pairing { display:flex; flex-wrap:wrap; gap:8px; align-items:end; margin-bottom:16px; }
     .pairing input { max-width:320px; }
@@ -2180,8 +2195,12 @@ HTML_PAGE = """<!DOCTYPE html>
     .setup-step[hidden] { display:none; }
     #settings-custom-currency[hidden], #setup-custom-currency[hidden] { display:none; }
     .cart-qty { display:flex; align-items:center; gap:4px; }
-    .cart-qty input { width:72px; padding:6px; text-align:center; }
-    .cart-qty button { min-width:32px; padding:6px; }
+    .cart-qty input { width:58px; padding:5px; text-align:center; }
+    .cart-qty button { min-width:28px; padding:5px 8px; border:1px solid var(--brd); background:var(--th); color:var(--txt); border-radius:4px; cursor:pointer; font-weight:700; }
+    @media (max-width: 900px) {
+      .pos-split { grid-template-columns:1fr; }
+      .pos-actions-row { grid-template-columns:1fr; }
+    }
     #receipt { display:none; }
     .receipt { width:var(--receipt-width, 80mm); max-width:100%; margin:0 auto; color:#000; background:#fff; font:12px/1.35 Arial,sans-serif; }
     .receipt h2, .receipt p { text-align:center; margin:4px 0; }
@@ -2267,31 +2286,65 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <!-- 1. POS -->
   <section id="pos" class="panel active">
-    <div class="grid2">
-      <div class="box">
+    <div class="pos-split">
+      <div class="box pos-invoice-box">
+        <div class="pos-invoice-header">
+          <h3 data-i18n="pos.receipt">الفاتورة الحالية</h3>
+          <span id="cart-item-count" class="pos-item-badge">0</span>
+        </div>
+        <div class="table-scroll">
+          <table class="pos-invoice-table">
+            <thead>
+              <tr>
+                <th data-i18n="pos.colIndex">#</th>
+                <th data-i18n="pos.colName">اسم المنتج</th>
+                <th data-i18n="pos.colCode">رقم المنتج</th>
+                <th data-i18n="pos.colQty">العدد</th>
+                <th data-i18n="pos.colUnitPrice">سعر الوحدة</th>
+                <th data-i18n="pos.colLineTotal">السعر النهائي</th>
+                <th data-i18n="pos.colRemove">حذف</th>
+              </tr>
+            </thead>
+            <tbody id="cart-body"></tbody>
+          </table>
+        </div>
+        <div class="pos-summary">
+          <div class="pos-summary-row">
+            <span data-i18n="pos.itemCountLabel">عدد الأصناف</span>
+            <strong id="cart-summary-count">0</strong>
+          </div>
+          <div class="pos-summary-row">
+            <span data-i18n="pos.subtotal">المجموع قبل الضريبة</span>
+            <strong id="cart-subtotal">0</strong>
+          </div>
+          <div class="pos-summary-row">
+            <span id="cart-vat-label">ضريبة القيمة المضافة (0%)</span>
+            <strong id="cart-vat">0</strong>
+          </div>
+          <div class="pos-summary-row pos-summary-total">
+            <span data-i18n="pos.grandTotal">الإجمالي النهائي</span>
+            <span id="cart-total">0</span>
+          </div>
+        </div>
+      </div>
+      <div class="box pos-controls-box">
         <h3 data-i18n="pos.searchTitle">البحث عن صنف للبيع</h3>
-        <label data-i18n="pos.searchLabel">اسم الصنف أو الباركود (جرب: 6221002 أو مكرونة)</label>
+        <label for="pos-search" data-i18n="pos.searchLabel">اسم الصنف أو الباركود (جرب: 6221002 أو مكرونة)</label>
         <input id="pos-search" data-i18n-placeholder="pos.searchPlaceholder" placeholder="اكتب اسم الصنف أو امسح الباركود..." oninput="renderProductMatches()" onkeydown="if(event.key==='Enter') addToCart()" />
         <div id="product-results" class="product-results"></div>
-        <label data-i18n="pos.quantity">الكمية</label>
-        <input id="pos-qty" type="number" value="1" min="1" />
-        <button class="btn" onclick="addToCart()" data-i18n="pos.add">إضافة للفاتورة</button>
-        <div id="pos-msg"></div>
-      </div>
-      <div class="box">
-        <h3 data-i18n="pos.receipt">الفاتورة الحالية</h3>
-        <table>
-          <thead><tr><th data-i18n="pos.product">الصنف</th><th data-i18n="pos.quantity">الكمية</th><th data-i18n="pos.price">السعر</th><th data-i18n="pos.total">الإجمالي</th></tr></thead>
-          <tbody id="cart-body"></tbody>
-        </table>
-        <button class="btn" style="background:#64748b" onclick="clearCart()" data-i18n="pos.clear">مسح الفاتورة الحالية</button>
-        <p style="font-size:18px; font-weight:800; margin-top:12px;"><span data-i18n="pos.total">الإجمالي</span>: <span id="cart-total">0</span></p>
+        <label for="pos-qty" data-i18n="pos.quantity">الكمية</label>
+        <input id="pos-qty" type="number" value="1" min="1" step="1" onkeydown="if(event.key==='Enter') addToCart()" />
+        <button class="btn" type="button" onclick="addToCart()" data-i18n="pos.add">إضافة للفاتورة</button>
         <label for="payment-type" data-i18n="pos.payment">طريقة الدفع</label>
         <select id="payment-type">
           <option value="cash" data-i18n="pos.cash">دفع فوري</option>
           <option value="credit" data-i18n="pos.credit">آجل</option>
         </select>
-        <button class="btn" style="background:#1d4ed8" onclick="checkout()" data-i18n="pos.checkout">إتمام البيع وخصم من الصالة</button>
+        <div class="pos-actions-row">
+          <button class="btn" type="button" style="background:#1d4ed8" onclick="checkout()" data-i18n="pos.checkout">إتمام البيع</button>
+          <button class="btn" type="button" style="background:#64748b" onclick="clearCart()" data-i18n="pos.clear">مسح الفاتورة</button>
+        </div>
+        <div id="pos-msg" aria-live="polite"></div>
         <button class="btn" type="button" onclick="loadZReport()" data-i18n="pos.zReport">ملخص الوردية (Z)</button>
         <div id="z-report" aria-live="polite"></div>
       </div>
@@ -2640,8 +2693,16 @@ const TRANSLATIONS = {
     'pos.receipt': 'الفاتورة الحالية', 'pos.product': 'الصنف',
     'pos.price': 'السعر', 'pos.total': 'الإجمالي', 'pos.payment': 'طريقة الدفع',
     'pos.cash': 'دفع فوري', 'pos.credit': 'آجل',
-    'pos.checkout': 'إتمام البيع وخصم من الصالة',
-    'pos.clear': 'مسح الفاتورة الحالية', 'pos.zReport': 'ملخص الوردية (Z)',
+    'pos.checkout': 'إتمام البيع',
+    'pos.clear': 'مسح الفاتورة', 'pos.zReport': 'ملخص الوردية (Z)',
+    'pos.colIndex': '#', 'pos.colName': 'اسم المنتج',
+    'pos.colCode': 'رقم المنتج', 'pos.colQty': 'العدد',
+    'pos.colUnitPrice': 'سعر الوحدة', 'pos.colLineTotal': 'السعر النهائي',
+    'pos.colRemove': 'حذف', 'pos.removeItem': 'حذف',
+    'pos.emptyCart': 'لا توجد أصناف في الفاتورة الحالية',
+    'pos.itemCountLabel': 'عدد الأصناف', 'pos.unitsLabel': 'وحدة',
+    'pos.subtotal': 'المجموع قبل الضريبة', 'pos.vat': 'ضريبة القيمة المضافة',
+    'pos.grandTotal': 'الإجمالي النهائي',
     'receipt.invoice': 'فاتورة',
     'stock.receiveTitle': 'أ) استلام طلبية جديدة للمخزن الخلفي',
     'stock.transferTitle': 'ب) سحب وحدة أو كرتونة لصالة العرض',
@@ -2751,8 +2812,16 @@ const TRANSLATIONS = {
     'pos.receipt': 'Current Receipt', 'pos.product': 'Product',
     'pos.price': 'Price', 'pos.total': 'Total', 'pos.payment': 'Payment method',
     'pos.cash': 'Cash', 'pos.credit': 'Credit',
-    'pos.checkout': 'Complete sale and deduct from floor',
-    'pos.clear': 'Clear current receipt', 'pos.zReport': 'Shift Summary (Z)',
+    'pos.checkout': 'Complete Sale',
+    'pos.clear': 'Clear Invoice', 'pos.zReport': 'Shift Summary (Z)',
+    'pos.colIndex': '#', 'pos.colName': 'Product Name',
+    'pos.colCode': 'Product Code', 'pos.colQty': 'Qty',
+    'pos.colUnitPrice': 'Unit Price', 'pos.colLineTotal': 'Line Total',
+    'pos.colRemove': 'Remove', 'pos.removeItem': 'Remove',
+    'pos.emptyCart': 'No items in the current invoice',
+    'pos.itemCountLabel': 'Items', 'pos.unitsLabel': 'units',
+    'pos.subtotal': 'Subtotal', 'pos.vat': 'VAT',
+    'pos.grandTotal': 'Grand Total',
     'receipt.invoice': 'Invoice',
     'stock.receiveTitle': 'A) Receive a delivery into the back warehouse',
     'stock.transferTitle': 'B) Move units or packs to the sales floor',
@@ -2805,6 +2874,7 @@ const TRANSLATIONS = {
 };
 let currentLanguage = localStorage.getItem('supermarketLanguage') || 'ar';
 let currencyCode = 'EGP';
+let vatPercent = 0;
 let sessionToken = localStorage.getItem('supermarketSessionToken') || '';
 let currentUser = null;
 let state = {
@@ -2842,6 +2912,7 @@ function applyLanguage(language) {
   document.getElementById('language-toggle').textContent = currentLanguage === 'ar' ? 'EN' : 'AR';
   setTheme(document.documentElement.dataset.theme || 'light');
   if (typeof setupStep !== 'undefined') moveSetup(0);
+  if (document.getElementById('cart-body')) renderCart();
 }
 
 async function toggleLanguage() {
@@ -2919,6 +2990,7 @@ async function finishSetup() {
     document.getElementById('setup-pin').value = '';
     currentUser.username = result.username;
     currencyCode = result.settings.currency_code;
+    vatPercent = Number(result.settings.vat_percent) || 0;
     applyLanguage(result.settings.language);
     document.getElementById('login-msg').textContent = tr('status.setupDone');
     await loadDashboard();
@@ -3077,6 +3149,7 @@ async function loadDashboard() {
   document.getElementById('must-change-pin-banner').hidden = true;
   const settings = await api('/api/settings');
   currencyCode = settings.currency_code || 'EGP';
+  vatPercent = Number(settings.vat_percent) || 0;
   applyLanguage(settings.language || currentLanguage);
   document.getElementById('settings-language').value = settings.language || currentLanguage;
   setCurrencySelect('settings', currencyCode);
@@ -3227,6 +3300,7 @@ async function saveStoreSettings() {
       currency_code: selectedCurrency('settings')
     });
     currencyCode = result.currency_code;
+    vatPercent = Number(result.vat_percent) || 0;
     applyLanguage(result.language);
     showOrderMessage('settings-msg', `${tr('status.saved')} VAT: ${result.vat_percent}%`, true);
   } catch (error) {
@@ -3989,55 +4063,79 @@ function updateCartQty(barcode, newQty) {
 
 function renderCart() {
   let tot = 0;
+  let totalUnits = 0;
   const body = document.getElementById('cart-body');
   body.replaceChildren();
-  cart.forEach(item => {
-    const subtotal = item.qty * item.price;
-    tot += subtotal;
-    const row = document.createElement('tr');
-    addTextCell(row, item.name);
-    const quantityCell = document.createElement('td');
-    const decreaseButton = document.createElement('button');
-    decreaseButton.type = 'button';
-    decreaseButton.textContent = '-';
-    decreaseButton.setAttribute('aria-label', `تقليل كمية ${item.name}`);
-    decreaseButton.addEventListener('click', () => {
-      if (item.qty === 1) removeFromCart(item.barcode);
-      else updateCartQty(item.barcode, item.qty - 1);
+  if (!cart.length) {
+    const emptyRow = document.createElement('tr');
+    emptyRow.className = 'pos-empty-row';
+    const emptyCell = document.createElement('td');
+    emptyCell.colSpan = 7;
+    emptyCell.textContent = tr('pos.emptyCart');
+    emptyRow.appendChild(emptyCell);
+    body.appendChild(emptyRow);
+  } else {
+    cart.forEach((item, index) => {
+      const lineTotal = Math.round(item.qty * item.price * 100) / 100;
+      tot += lineTotal;
+      totalUnits += item.qty;
+      const row = document.createElement('tr');
+      addTextCell(row, String(index + 1));
+      addTextCell(row, item.name);
+      const codeCell = addTextCell(row, item.barcode);
+      codeCell.className = 'pos-code';
+      const quantityCell = document.createElement('td');
+      const decreaseButton = document.createElement('button');
+      decreaseButton.type = 'button';
+      decreaseButton.textContent = '-';
+      decreaseButton.setAttribute('aria-label', `${currentLanguage === 'en' ? 'Decrease quantity for' : 'تقليل كمية'} ${item.name}`);
+      decreaseButton.addEventListener('click', () => {
+        if (item.qty === 1) removeFromCart(item.barcode);
+        else updateCartQty(item.barcode, item.qty - 1);
+      });
+      const quantityInput = document.createElement('input');
+      quantityInput.type = 'number';
+      quantityInput.min = '1';
+      quantityInput.step = '1';
+      quantityInput.value = String(item.qty);
+      quantityInput.setAttribute('aria-label', `${tr('pos.colQty')} ${item.name}`);
+      quantityInput.addEventListener('change', () => updateCartQty(item.barcode, quantityInput.value));
+      const increaseButton = document.createElement('button');
+      increaseButton.type = 'button';
+      increaseButton.textContent = '+';
+      increaseButton.setAttribute('aria-label', `${currentLanguage === 'en' ? 'Increase quantity for' : 'زيادة كمية'} ${item.name}`);
+      increaseButton.addEventListener('click', () => updateCartQty(item.barcode, item.qty + 1));
+      const quantityControls = document.createElement('div');
+      quantityControls.className = 'cart-qty';
+      quantityControls.appendChild(decreaseButton);
+      quantityControls.appendChild(quantityInput);
+      quantityControls.appendChild(increaseButton);
+      quantityCell.appendChild(quantityControls);
+      row.appendChild(quantityCell);
+      addTextCell(row, formatMoney(item.price));
+      addTextCell(row, formatMoney(lineTotal));
+      const actionCell = document.createElement('td');
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn pos-remove-btn';
+      button.textContent = tr('pos.removeItem');
+      button.setAttribute('aria-label', `${tr('pos.removeItem')} ${item.name}`);
+      button.addEventListener('click', () => removeFromCart(item.barcode));
+      actionCell.appendChild(button);
+      row.appendChild(actionCell);
+      body.appendChild(row);
     });
-    const quantityInput = document.createElement('input');
-    quantityInput.type = 'number';
-    quantityInput.min = '1';
-    quantityInput.step = '1';
-    quantityInput.value = String(item.qty);
-    quantityInput.setAttribute('aria-label', `كمية ${item.name}`);
-    quantityInput.addEventListener('change', () => updateCartQty(item.barcode, quantityInput.value));
-    const increaseButton = document.createElement('button');
-    increaseButton.type = 'button';
-    increaseButton.textContent = '+';
-    increaseButton.setAttribute('aria-label', `زيادة كمية ${item.name}`);
-    increaseButton.addEventListener('click', () => updateCartQty(item.barcode, item.qty + 1));
-    const quantityControls = document.createElement('div');
-    quantityControls.className = 'cart-qty';
-    quantityControls.appendChild(decreaseButton);
-    quantityControls.appendChild(quantityInput);
-    quantityControls.appendChild(increaseButton);
-    quantityCell.appendChild(quantityControls);
-    row.appendChild(quantityCell);
-    addTextCell(row, item.price);
-    addTextCell(row, subtotal);
-    const actionCell = document.createElement('td');
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'btn replenishment-action';
-    button.style.background = '#b91c1c';
-    button.textContent = 'حذف';
-    button.addEventListener('click', () => removeFromCart(item.barcode));
-    actionCell.appendChild(button);
-    row.appendChild(actionCell);
-    body.appendChild(row);
-  });
-  document.getElementById('cart-total').textContent = formatMoney(tot);
+  }
+  const subtotal = Math.round(tot * 100) / 100;
+  const vatAmount = Math.round((subtotal * vatPercent / 100) * 100) / 100;
+  const grandTotal = Math.round((subtotal + vatAmount) * 100) / 100;
+  const countText = `${cart.length} (${totalUnits} ${tr('pos.unitsLabel')})`;
+  document.getElementById('cart-item-count').textContent = countText;
+  document.getElementById('cart-summary-count').textContent = countText;
+  document.getElementById('cart-subtotal').textContent = formatMoney(subtotal);
+  document.getElementById('cart-vat-label').textContent = `${tr('pos.vat')} (${vatPercent}%)`;
+  document.getElementById('cart-vat').textContent = formatMoney(vatAmount);
+  document.getElementById('cart-total').textContent = formatMoney(grandTotal);
 }
 
 function removeFromCart(barcode) {
