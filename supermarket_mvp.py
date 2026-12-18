@@ -27,7 +27,9 @@ import sys
 import tempfile
 import time
 from collections.abc import Generator
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -59,13 +61,18 @@ DB_PATH = resolve_database_path()
 PORT = 8000
 MAX_REQUEST_BYTES = 2 * 1024 * 1024
 PIN_ITERATIONS = 260_000
-LEMON_STORE_ID = os.environ.get("LEMON_STORE_ID", "")
-LEMON_PRODUCT_ID = os.environ.get("LEMON_PRODUCT_ID", "")
-LEMON_VARIANT_ID = os.environ.get("LEMON_VARIANT_ID", "")
 logger = logging.getLogger(__name__)
 
 
 class ConflictError(Exception):
+    pass
+
+
+class LicenseError(Exception):
+    pass
+
+
+class LicenseServiceUnavailable(LicenseError):
     pass
 
 
@@ -1384,6 +1391,8 @@ def load_demo_data() -> dict:
 class LicenseManager:
     TRIAL_DAYS = 14
     OFFLINE_GRACE_DAYS = 30
+    API_BASE_URL = "https://payhip.com/api/v2/license/"
+    REQUEST_TIMEOUT_SECONDS = 10
 
     def get_state(self) -> dict:
         with get_conn() as conn:
@@ -1400,11 +1409,221 @@ class LicenseManager:
         except ValueError:
             return None
 
+    @staticmethod
+    def _localized(arabic: str, english: str) -> str:
+        language = get_store_settings().get("language", "ar")
+        return english if language == "en" else arabic
+
+    def _request(
+        self,
+        method: str,
+        endpoint: str,
+        license_key: str,
+    ) -> dict:
+        secret_key = os.environ.get("PAYHIP_PRODUCT_SECRET_KEY", "").strip()
+        if not secret_key:
+            raise LicenseError(self._localized(
+                "إعداد مفتاح منتج Payhip مفقود.",
+                "Payhip product secret is not configured.",
+            ))
+
+        url = urllib.parse.urljoin(self.API_BASE_URL, endpoint)
+        headers = {
+            "Accept": "application/json",
+            "product-secret-key": secret_key,
+        }
+        request_data = None
+        if method == "GET":
+            url = f"{url}?{urllib.parse.urlencode({'license_key': license_key})}"
+        else:
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            request_data = urllib.parse.urlencode(
+                {"license_key": license_key}
+            ).encode("ascii")
+
+        request = urllib.request.Request(
+            url,
+            data=request_data,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=self.REQUEST_TIMEOUT_SECONDS
+            ) as response:
+                body = response.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500:
+                raise LicenseServiceUnavailable(self._localized(
+                    "خدمة Payhip غير متاحة حالياً.",
+                    "Payhip is temporarily unavailable.",
+                )) from None
+            raise LicenseError(self._localized(
+                "رفضت خدمة Payhip مفتاح الترخيص أو العملية المطلوبة.",
+                "Payhip rejected the license key or requested operation.",
+            )) from None
+        except (urllib.error.URLError, TimeoutError, OSError, ConnectionError):
+            logger.warning("Payhip license API request failed due to a network error")
+            raise LicenseServiceUnavailable(self._localized(
+                "تعذر الاتصال بخدمة Payhip للتحقق من الترخيص.",
+                "Could not reach Payhip to verify the license.",
+            )) from None
+
+        if not body:
+            return {}
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise LicenseError(self._localized(
+                "أعادت خدمة Payhip استجابة غير صالحة.",
+                "Payhip returned an invalid response.",
+            )) from None
+        if not isinstance(payload, dict):
+            raise LicenseError(self._localized(
+                "أعادت خدمة Payhip استجابة غير صالحة.",
+                "Payhip returned an invalid response.",
+            ))
+        return payload
+
+    def _max_uses(self) -> int:
+        raw_value = os.environ.get("PAYHIP_MAX_USES", "2").strip() or "2"
+        try:
+            max_uses = int(raw_value)
+        except ValueError:
+            raise LicenseError(self._localized(
+                "إعداد PAYHIP_MAX_USES يجب أن يكون عدداً صحيحاً غير سالب.",
+                "PAYHIP_MAX_USES must be a non-negative integer.",
+            )) from None
+        if max_uses < 0:
+            raise LicenseError(self._localized(
+                "إعداد PAYHIP_MAX_USES يجب أن يكون عدداً صحيحاً غير سالب.",
+                "PAYHIP_MAX_USES must be a non-negative integer.",
+            ))
+        return max_uses
+
+    def _offline_fallback(self, license_key: str) -> dict | None:
+        state = self.get_state()
+        stored_key = str(state.get("license_key", ""))
+        verified_at = self._parse_time(state.get("last_verified_at"))
+        if (
+            stored_key
+            and hmac.compare_digest(
+                stored_key.encode("utf-8"), license_key.encode("utf-8")
+            )
+            and str(state.get("status", "")).lower() in {"active", "licensed"}
+            and verified_at
+            and datetime.now() - verified_at <= timedelta(days=self.OFFLINE_GRACE_DAYS)
+        ):
+            return {"_offline_grace": True}
+        return None
+
+    def verify_license_remote(self, license_key: str) -> dict:
+        clean_key = str(license_key or "").strip()
+        if not clean_key or len(clean_key) > 500:
+            raise LicenseError(self._localized(
+                "أدخل مفتاح ترخيص صالحاً.",
+                "Enter a valid license key.",
+            ))
+        try:
+            payload = self._request("GET", "verify", clean_key)
+        except LicenseServiceUnavailable:
+            offline = self._offline_fallback(clean_key)
+            if offline:
+                return offline
+            raise
+
+        data = payload.get("data")
+        if not isinstance(data, dict) or not data:
+            raise LicenseError(self._localized(
+                "مفتاح الترخيص غير صالح.",
+                "The license key is invalid.",
+            ))
+        if data.get("enabled") is not True:
+            raise LicenseError(self._localized(
+                "مفتاح الترخيص معطّل.",
+                "The license key is disabled.",
+            ))
+        expected_product_link = os.environ.get("PAYHIP_PRODUCT_LINK", "").strip()
+        if expected_product_link and str(data.get("product_link", "")) != expected_product_link:
+            raise LicenseError(self._localized(
+                "مفتاح الترخيص لا ينتمي إلى هذا المنتج.",
+                "The license key belongs to a different product.",
+            ))
+        return data
+
+    def activate_license(self, license_key: str) -> dict:
+        clean_key = str(license_key or "").strip()
+        max_uses = self._max_uses()
+        data = self.verify_license_remote(clean_key)
+        if data.get("_offline_grace"):
+            return {**self.get_status(), "offline_fallback": True}
+
+        if max_uses:
+            try:
+                uses = int(data.get("uses"))
+            except (TypeError, ValueError):
+                raise LicenseError(self._localized(
+                    "تعذر التحقق من عدد مرات تفعيل هذا المفتاح.",
+                    "Payhip did not return a valid activation count.",
+                )) from None
+            if uses >= max_uses:
+                raise LicenseError(self._localized(
+                    "تم الوصول إلى الحد الأقصى لعدد مرات التفعيل.",
+                    "The maximum number of activations has been reached.",
+                ))
+
+        try:
+            result = self._request("PUT", "usage", clean_key)
+        except LicenseServiceUnavailable:
+            if self._offline_fallback(clean_key):
+                return {**self.get_status(), "offline_fallback": True}
+            raise
+        if result.get("success") is False or result.get("status") is False:
+            raise LicenseError(self._localized(
+                "تعذر تفعيل مفتاح الترخيص.",
+                "The license could not be activated.",
+            ))
+        verified_at = datetime.now().isoformat(timespec="seconds")
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE license_state
+                SET license_key = ?, status = 'active', last_verified_at = ?
+                WHERE singleton_id = 1
+                """,
+                (clean_key, verified_at),
+            )
+        return {**self.get_status(), "offline_fallback": False}
+
+    def deactivate_license(self) -> dict:
+        state = self.get_state()
+        license_key = str(state.get("license_key", ""))
+        if not license_key:
+            raise LicenseError(self._localized(
+                "لا يوجد مفتاح ترخيص نشط لإلغاء تفعيله.",
+                "There is no active license to deactivate.",
+            ))
+        result = self._request("PUT", "decrease", license_key)
+        if result.get("success") is False or result.get("status") is False:
+            raise LicenseError(self._localized(
+                "تعذر إلغاء تفعيل الترخيص لدى Payhip.",
+                "Payhip could not deactivate this license.",
+            ))
+        with get_conn() as conn:
+            conn.execute(
+                """
+                UPDATE license_state
+                SET license_key = '', status = 'trial', last_verified_at = NULL
+                WHERE singleton_id = 1
+                """
+            )
+        return self.get_status()
+
     def is_active(self, now: datetime | None = None) -> bool:
         current_time = now or datetime.now()
         state = self.get_state()
         verified_at = self._parse_time(state.get("last_verified_at"))
-        if state.get("status") in {"ACTIVE", "LICENSED"} and verified_at:
+        if str(state.get("status", "")).lower() in {"active", "licensed"} and verified_at:
             if current_time - verified_at <= timedelta(days=self.OFFLINE_GRACE_DAYS):
                 return True
         trial_started = self._parse_time(state.get("trial_started_at"))
@@ -1436,7 +1655,12 @@ class LicenseManager:
                     / 86400
                 ),
             )
-        if state.get("status") in {"ACTIVE", "LICENSED"} and self.is_active(current_time):
+        license_active = (
+            str(state.get("status", "")).lower() in {"active", "licensed"}
+            and verified_at is not None
+            and current_time - verified_at <= timedelta(days=self.OFFLINE_GRACE_DAYS)
+        )
+        if license_active:
             display_status = "LICENSED"
         elif self.is_active(current_time):
             display_status = "TRIAL"
@@ -1450,10 +1674,12 @@ class LicenseManager:
             "trial_days_remaining": trial_remaining,
             "last_verified_at": state.get("last_verified_at"),
             "offline_grace_days_remaining": grace_remaining,
+            "offline_grace_active": license_active,
+            "license_key_masked": (
+                f"••••{state['license_key'][-4:]}"
+                if state.get("license_key") else ""
+            ),
         }
-
-    def verify_with_lemonsqueezy(self, license_key: str) -> dict:
-        raise NotImplementedError("Live Lemon Squeezy verification will be added in Step 2.")
 
 
 def get_product_lookup() -> list[dict]:
@@ -2075,6 +2301,11 @@ HTML_PAGE = """<!DOCTYPE html>
         <h4 data-i18n="license.title">حالة الترخيص</h4>
         <p id="license-status" aria-live="polite"></p>
         <p id="license-instance"></p>
+        <label for="license-key" data-i18n="license.key">مفتاح الترخيص</label>
+        <input id="license-key" type="password" maxlength="500" autocomplete="off" />
+        <button class="btn" type="button" onclick="activateLicense()" data-i18n="license.activate">تفعيل الترخيص</button>
+        <button class="btn" type="button" onclick="deactivateLicense()" data-i18n="license.deactivate">إلغاء تفعيل هذا الجهاز</button>
+        <div id="license-msg" aria-live="polite"></div>
       </div>
       <div class="box">
         <h3 data-i18n="demo.title">البيانات التجريبية</h3>
@@ -2207,6 +2438,12 @@ const TRANSLATIONS = {
     'license.title': 'حالة الترخيص', 'license.trial': 'فترة تجريبية',
     'license.active': 'مرخّص', 'license.expired': 'منتهية الصلاحية',
     'license.days': 'الأيام المتبقية', 'license.instance': 'معرّف التثبيت',
+    'license.key': 'مفتاح الترخيص', 'license.activate': 'تفعيل الترخيص',
+    'license.deactivate': 'إلغاء تفعيل هذا الجهاز',
+    'license.offlineGrace': 'فترة السماح دون اتصال',
+    'license.activated': 'تم تفعيل الترخيص بنجاح.',
+    'license.deactivated': 'تم إلغاء تفعيل الترخيص لهذا الجهاز.',
+    'license.offlineFallback': 'تعذر الاتصال؛ تم السماح بالاستمرار ضمن فترة السماح دون اتصال.',
     'demo.title': 'البيانات التجريبية',
     'demo.description': 'تُضاف المنتجات التجريبية فقط عند طلبك.',
     'demo.load': 'تحميل بيانات تجريبية', 'demo.loaded': 'تم تحميل المنتجات التجريبية',
@@ -2302,6 +2539,12 @@ const TRANSLATIONS = {
     'license.title': 'License Status', 'license.trial': 'Free trial',
     'license.active': 'Licensed', 'license.expired': 'Expired',
     'license.days': 'Days remaining', 'license.instance': 'Instance ID',
+    'license.key': 'License key', 'license.activate': 'Activate License',
+    'license.deactivate': 'Deactivate This Device',
+    'license.offlineGrace': 'Offline grace period',
+    'license.activated': 'License activated.',
+    'license.deactivated': 'License deactivated on this device.',
+    'license.offlineFallback': 'Payhip is unreachable; continuing within the offline grace period.',
     'demo.title': 'Demo Data',
     'demo.description': 'Demo products are only added when you request it.',
     'demo.load': 'Load Demo Data', 'demo.loaded': 'Demo products loaded',
@@ -2771,11 +3014,40 @@ async function loadLicenseStatus() {
     const statusText = license.status === 'LICENSED' ? tr('license.active') :
       license.status === 'TRIAL' ? `${tr('license.trial')} — ${license.trial_days_remaining} ${tr('license.days')}` :
       tr('license.expired');
-    document.getElementById('license-status').textContent = statusText;
+    const keyText = license.license_key_masked
+      ? ` — ${tr('license.key')}: ${license.license_key_masked}` : '';
+    document.getElementById('license-status').textContent = `${statusText}${keyText}`;
     document.getElementById('license-instance').textContent =
-      `${tr('license.instance')}: ${license.instance_id}`;
+      `${tr('license.instance')}: ${license.instance_id}` +
+      (license.status === 'LICENSED'
+        ? ` — ${tr('license.offlineGrace')}: ${license.offline_grace_days_remaining} ${tr('license.days')}`
+        : '');
   } catch (error) {
     document.getElementById('license-status').textContent = error.message;
+  }
+}
+
+async function activateLicense() {
+  try {
+    const result = await api('/api/license/activate', 'POST', {
+      license_key: document.getElementById('license-key').value
+    });
+    document.getElementById('license-key').value = '';
+    document.getElementById('license-msg').textContent = result.offline_fallback
+      ? tr('license.offlineFallback') : tr('license.activated');
+    await loadLicenseStatus();
+  } catch (error) {
+    document.getElementById('license-msg').textContent = error.message;
+  }
+}
+
+async function deactivateLicense() {
+  try {
+    await api('/api/license/deactivate', 'POST', {});
+    document.getElementById('license-msg').textContent = tr('license.deactivated');
+    await loadLicenseStatus();
+  } catch (error) {
+    document.getElementById('license-msg').textContent = error.message;
   }
 }
 
@@ -3812,6 +4084,10 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_error(self, exc: Exception) -> None:
         if isinstance(exc, ConflictError):
             self._json(409, {"error": str(exc)})
+        elif isinstance(exc, LicenseServiceUnavailable):
+            self._json(503, {"error": str(exc)})
+        elif isinstance(exc, LicenseError):
+            self._json(400, {"error": str(exc)})
         elif isinstance(exc, ValueError):
             self._json(400, {"error": str(exc)})
         elif isinstance(exc, sqlite3.IntegrityError):
@@ -3962,6 +4238,8 @@ class Handler(BaseHTTPRequestHandler):
             "/api/backup/restore": {"ADMIN"},
             "/api/demo/load": {"ADMIN"},
             "/api/setup/complete": {"ADMIN"},
+            "/api/license/activate": {"ADMIN"},
+            "/api/license/deactivate": {"ADMIN"},
         }
         roles = {"ADMIN"} if is_void_path or is_deactivate_path else role_rules.get(path)
         session = self._authorize(roles)
@@ -4062,6 +4340,13 @@ class Handler(BaseHTTPRequestHandler):
                 ))
             elif path == "/api/demo/load":
                 self._json(200, load_demo_data())
+            elif path == "/api/license/activate":
+                self._json(
+                    200,
+                    LicenseManager().activate_license(data.get("license_key", "")),
+                )
+            elif path == "/api/license/deactivate":
+                self._json(200, LicenseManager().deactivate_license())
             elif path == "/api/users":
                 self._json(201, create_managed_user(
                     data.get("username", ""),

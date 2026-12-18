@@ -6,9 +6,25 @@ import threading
 import unittest
 from unittest.mock import patch
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 
 import supermarket_mvp as app
+
+
+class MockHTTPResponse:
+    def __init__(self, payload):
+        self.payload = json.dumps(payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def read(self):
+        return self.payload
 
 
 class SupermarketMVPTests(unittest.TestCase):
@@ -1080,6 +1096,274 @@ class SupermarketMVPTests(unittest.TestCase):
             self.assertEqual(settings["language"], "en")
             self.assertEqual(settings["currency_code"], "USD")
             self.assertEqual(settings["setup_completed"], "1")
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_payhip_license_valid_activation_uses_expected_header_and_form(self):
+        license_key = "valid-license-key"
+        secret_value = f"mock-{uuid.uuid4().hex}"
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": secret_value,
+            "PAYHIP_PRODUCT_LINK": "product-123",
+            "PAYHIP_MAX_USES": "2",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                side_effect=[
+                    MockHTTPResponse({
+                        "data": {
+                            "enabled": True,
+                            "product_link": "product-123",
+                            "uses": 1,
+                        }
+                    }),
+                    MockHTTPResponse({"success": True, "data": {}}),
+                ],
+            ) as urlopen:
+                status = app.LicenseManager().activate_license(license_key)
+
+        verify_request = urlopen.call_args_list[0].args[0]
+        usage_request = urlopen.call_args_list[1].args[0]
+        verify_url = urllib.parse.urlsplit(verify_request.full_url)
+        self.assertEqual(verify_request.get_method(), "GET")
+        self.assertEqual(verify_url.path, "/api/v2/license/verify")
+        self.assertEqual(
+            urllib.parse.parse_qs(verify_url.query)["license_key"], [license_key]
+        )
+        self.assertEqual(
+            {name.lower(): value for name, value in verify_request.header_items()}[
+                "product-secret-key"
+            ],
+            secret_value,
+        )
+        self.assertEqual(usage_request.get_method(), "PUT")
+        self.assertEqual(
+            urllib.parse.urlsplit(usage_request.full_url).path,
+            "/api/v2/license/usage",
+        )
+        self.assertEqual(
+            urllib.parse.parse_qs(usage_request.data.decode("ascii")),
+            {"license_key": [license_key]},
+        )
+        with app.get_conn() as conn:
+            local = conn.execute(
+                "SELECT license_key, status, last_verified_at FROM license_state "
+                "WHERE singleton_id = 1"
+            ).fetchone()
+        self.assertEqual(local["license_key"], license_key)
+        self.assertEqual(local["status"], "active")
+        self.assertTrue(local["last_verified_at"])
+        self.assertEqual(status["license_key_masked"], "••••-key")
+        self.assertNotIn(secret_value, json.dumps(status))
+
+    def test_payhip_rejects_disabled_or_invalid_license_without_activation(self):
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+            "PAYHIP_MAX_USES": "2",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                return_value=MockHTTPResponse({
+                    "data": {"enabled": False, "uses": 0}
+                }),
+            ) as urlopen:
+                with self.assertRaises(app.LicenseError):
+                    app.LicenseManager().activate_license("disabled-key")
+        urlopen.assert_called_once()
+
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+            "PAYHIP_MAX_USES": "2",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                return_value=MockHTTPResponse({"data": {}}),
+            ) as urlopen:
+                with self.assertRaises(app.LicenseError):
+                    app.LicenseManager().activate_license("invalid-key")
+        urlopen.assert_called_once()
+
+    def test_payhip_rejects_product_link_mismatch(self):
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+            "PAYHIP_PRODUCT_LINK": "expected-product",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                return_value=MockHTTPResponse({
+                    "data": {
+                        "enabled": True,
+                        "product_link": "another-product",
+                        "uses": 0,
+                    }
+                }),
+            ) as urlopen:
+                with self.assertRaises(app.LicenseError):
+                    app.LicenseManager().activate_license("foreign-key")
+        urlopen.assert_called_once()
+
+    def test_payhip_activation_limit_is_enforced_and_can_be_disabled(self):
+        response = MockHTTPResponse({
+            "data": {"enabled": True, "uses": 2}
+        })
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+            "PAYHIP_MAX_USES": "2",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                return_value=response,
+            ) as urlopen:
+                with self.assertRaises(app.LicenseError):
+                    app.LicenseManager().activate_license("at-limit")
+        urlopen.assert_called_once()
+
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+            "PAYHIP_MAX_USES": "0",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                side_effect=[
+                    MockHTTPResponse({
+                        "data": {"enabled": True, "uses": 999}
+                    }),
+                    MockHTTPResponse({"success": True}),
+                ],
+            ) as urlopen:
+                result = app.LicenseManager().activate_license("unlimited-key")
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertEqual(result["status"], "LICENSED")
+
+    def test_payhip_deactivation_decrements_remote_use_and_clears_local_key(self):
+        license_key = "license-to-move"
+        with app.get_conn() as conn:
+            conn.execute(
+                "UPDATE license_state SET license_key = ?, status = 'active', "
+                "last_verified_at = ? WHERE singleton_id = 1",
+                (license_key, app.datetime.now().isoformat(timespec="seconds")),
+            )
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                return_value=MockHTTPResponse({"success": True}),
+            ) as urlopen:
+                result = app.LicenseManager().deactivate_license()
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_method(), "PUT")
+        self.assertEqual(
+            urllib.parse.urlsplit(request.full_url).path,
+            "/api/v2/license/decrease",
+        )
+        self.assertEqual(
+            urllib.parse.parse_qs(request.data.decode("ascii")),
+            {"license_key": [license_key]},
+        )
+        with app.get_conn() as conn:
+            state = conn.execute(
+                "SELECT license_key, status, last_verified_at FROM license_state "
+                "WHERE singleton_id = 1"
+            ).fetchone()
+        self.assertEqual(state["license_key"], "")
+        self.assertEqual(state["status"], "trial")
+        self.assertIsNone(state["last_verified_at"])
+        self.assertEqual(result["status"], "TRIAL")
+
+    def test_payhip_timeout_uses_existing_license_offline_grace(self):
+        license_key = "existing-license"
+        last_verified = app.datetime.now() - app.timedelta(days=5)
+        with app.get_conn() as conn:
+            conn.execute(
+                "UPDATE license_state SET license_key = ?, status = 'active', "
+                "last_verified_at = ?, trial_started_at = ? WHERE singleton_id = 1",
+                (
+                    license_key,
+                    last_verified.isoformat(timespec="seconds"),
+                    (app.datetime.now() - app.timedelta(days=60)).isoformat(
+                        timespec="seconds"
+                    ),
+                ),
+            )
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                side_effect=TimeoutError(),
+            ) as urlopen:
+                result = app.LicenseManager().activate_license(license_key)
+        self.assertEqual(urlopen.call_count, 1)
+        self.assertEqual(result["status"], "LICENSED")
+        self.assertTrue(result["offline_fallback"])
+        self.assertTrue(result["offline_grace_active"])
+        self.assertGreater(result["offline_grace_days_remaining"], 0)
+
+    def test_payhip_usage_timeout_preserves_existing_offline_license(self):
+        license_key = "previously-verified-key"
+        verified_at = app.datetime.now() - app.timedelta(days=4)
+        with app.get_conn() as conn:
+            conn.execute(
+                "UPDATE license_state SET license_key = ?, status = 'active', "
+                "last_verified_at = ?, trial_started_at = ? WHERE singleton_id = 1",
+                (
+                    license_key,
+                    verified_at.isoformat(timespec="seconds"),
+                    (app.datetime.now() - app.timedelta(days=60)).isoformat(
+                        timespec="seconds"
+                    ),
+                ),
+            )
+        with patch.dict(os.environ, {
+            "PAYHIP_PRODUCT_SECRET_KEY": f"mock-{uuid.uuid4().hex}",
+        }):
+            with patch(
+                "supermarket_mvp.urllib.request.urlopen",
+                side_effect=[
+                    MockHTTPResponse({
+                        "data": {"enabled": True, "uses": 1}
+                    }),
+                    TimeoutError(),
+                ],
+            ) as urlopen:
+                result = app.LicenseManager().activate_license(license_key)
+        self.assertEqual(urlopen.call_count, 2)
+        self.assertTrue(result["offline_fallback"])
+        self.assertEqual(result["license_key_masked"], "••••-key")
+
+    def test_payhip_license_endpoints_are_admin_only_and_status_masks_key(self):
+        app.create_managed_user("license-cashier", "112233", "CASHIER")
+        with app.get_conn() as conn:
+            conn.execute(
+                "UPDATE license_state SET license_key = ?, status = 'active', "
+                "last_verified_at = ? WHERE singleton_id = 1",
+                ("local-test-key", app.datetime.now().isoformat(timespec="seconds")),
+            )
+        cashier = app.authenticate_user("license-cashier", "112233")
+        server, thread, base_url = self.start_server()
+        try:
+            with self.request(
+                base_url, "/api/license/status", token=self.admin_token
+            ) as response:
+                status = json.load(response)
+            self.assertEqual(status["license_key_masked"], "••••-key")
+            self.assertNotIn("license_key", status)
+            self.assertNotIn("PAYHIP_PRODUCT_SECRET_KEY", json.dumps(status))
+            for path, data in (
+                ("/api/license/activate", {"license_key": "any-key"}),
+                ("/api/license/deactivate", {}),
+            ):
+                with self.subTest(path=path):
+                    with self.assertRaises(urllib.error.HTTPError) as error:
+                        self.request(
+                            base_url, path, "POST", cashier["token"], data,
+                        )
+                    self.assertEqual(error.exception.code, 403)
+                    error.exception.close()
         finally:
             server.shutdown()
             server.server_close()
